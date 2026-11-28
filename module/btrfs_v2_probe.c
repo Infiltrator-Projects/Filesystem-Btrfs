@@ -145,7 +145,10 @@ static int mount_volume_impl(const IfsFsHostRuntimeV2 *h, void **handle, IfsFsVo
     *handle = NULL;
     if (!ifs_fs_host_v2_valid(h))
         return IFS_FS_INVALID;
-    if (!(h->capabilities & IFS_FS_HOST_READ_ONLY))
+    /* Read operations are also safe on a writable device when its owner has
+     * granted this provider exclusive access for the mounted generation. */
+    if (!(h->capabilities & IFS_FS_HOST_READ_ONLY) &&
+        !(h->capabilities & IFS_FS_HOST_EXCLUSIVE))
         return IFS_FS_ACCESS;
     IfsFsVolumeInfoV2 measured;
     uint32_t variant;
@@ -594,6 +597,23 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
     return rc;
 }
+static int format_profile(IfsFsFormatProfileV2 *profile)
+{
+    if(!profile || profile->structure_bytes<sizeof(*profile))return IFS_FS_INVALID;
+    *profile=(IfsFsFormatProfileV2){.structure_bytes=sizeof(*profile),
+        .flags=IFS_FS_FORMAT_ACCEPTS_LABEL|IFS_FS_FORMAT_REQUIRE_CHECK,
+        .format_variant=1u,.probe_variant=1u,.exact_block_bytes=FMT_SECTOR,
+        .layout=IFS_FS_LAYOUT_MULTI_EXTENT,
+        .minimum_bytes=128ull*1024u*1024u,
+        .recommended_bytes=1024ull*1024u*1024u,
+        .maximum_bytes=16ull*1024u*1024u*1024u};
+    return IFS_FS_OK;
+}
+static const IfsFsFormatProfileOpsV2 format_profile_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(format_profile_ops),
+        IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
+    .get_default=format_profile
+};
 #endif
 static int mount_volume(const IfsFsHostRuntimeV2 *h,void **handle,IfsFsVolumeInfoV2 *info)
 {
@@ -618,14 +638,37 @@ static int volume_label(void *handle,char *out,uint32_t capacity,uint32_t *bytes
     Mount *m=acquire(handle);
     return m ? finished(m,btrfs_reader_label(m->reader,out,capacity,bytes)) : IFS_FS_INVALID;
 }
+static int sync_volume(void *handle)
+{
+    Mount *m=acquire(handle);if(!m)return IFS_FS_INVALID;
+    int rc=IFS_FS_OK;
+    if(!(m->host.capabilities&IFS_FS_HOST_READ_ONLY)) {
+        if(!(m->host.capabilities&IFS_FS_HOST_DURABLE) || !m->host.flush)
+            rc=IFS_FS_ACCESS;
+        else if(m->host.flush(m->host.context)!=0)rc=IFS_FS_IO_ERROR;
+    }
+    return finished(m,rc);
+}
+static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
+{
+    if(!errors || flags)return IFS_FS_INVALID;
+    *errors=0u;
+    Mount *m=acquire(handle);if(!m)return IFS_FS_INVALID;
+    BtrfsReader *verification=NULL;
+    int rc=btrfs_reader_open(&m->host,&verification);
+    if(rc==IFS_FS_CORRUPT){*errors=1u;rc=IFS_FS_OK;}
+    if(verification)btrfs_reader_close(verification);
+    return finished(m,rc);
+}
 static const IfsFsVolumeOpsV2 volume_ops = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2), IFS_FS_GROUP_VOLUME, 0u,
-               IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET
+               IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET | IFS_FS_VOLUME_SYNC |
+               IFS_FS_VOLUME_CHECK
 #ifndef IFS_BTRFS_FIRMWARE
                | IFS_FS_VOLUME_FORMAT
 #endif
     },
-    .query = query_volume, .label=volume_label
+    .query = query_volume, .label=volume_label,.sync=sync_volume,.check=check_volume
 #ifndef IFS_BTRFS_FIRMWARE
     ,.format = format_volume
 #endif
@@ -669,6 +712,7 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
     if (group == IFS_FS_GROUP_METADATA) return &metadata_ops.header;
 #ifndef IFS_BTRFS_FIRMWARE
     if(group==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
+    if(group==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
 #endif
     return NULL;
 }
@@ -686,6 +730,7 @@ static const IfsFsModuleApiV2 api = {
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)
 #ifndef IFS_BTRFS_FIRMWARE
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
+                  |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
 #endif
                   ,
     .query_group = query};
