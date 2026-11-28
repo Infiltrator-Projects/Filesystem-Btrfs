@@ -22,6 +22,7 @@ enum {
     EXTENT_DATA = 108,
     EXTENT_CSUM = 128,
     ROOT_ITEM = 132,
+    ROOT_BACKREF = 144,
     CHUNK_ITEM = 228,
     STOP = 3
 };
@@ -324,6 +325,7 @@ typedef struct {
     unsigned found; /* match-key uniqueness across every DIR_INDEX item */
     char name[256];
     Key location;
+    uint64_t sequence;
     uint8_t type;
 } DirectorySearch;
 static int dir_item(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, void *ctx)
@@ -352,6 +354,7 @@ static int dir_item(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, vo
                 !find->location.id)
                 return IFS_FS_CORRUPT;
             find->type = p[29];
+            find->sequence = key.offset;
             memcpy(find->name, p + 30, n);
             find->name[n] = 0;
             find->length = n;
@@ -371,13 +374,52 @@ typedef struct {
     uint64_t id;
     Inode inode;
 } File;
+typedef struct {
+    uint64_t directory;
+    const DirectorySearch *entry;
+} SubvolumeLink;
+
+static int match_subvolume_link(BtrfsReader *r, Key key, const uint8_t *p,
+                                uint32_t size, void *context)
+{
+    (void)r;
+    (void)key;
+    const SubvolumeLink *link = context;
+    const DirectorySearch *entry = link->entry;
+    if (size < 18 || size - 18 != le16(p + 16))
+        return IFS_FS_CORRUPT;
+    if (le64(p) != link->directory || le64(p + 8) != entry->sequence ||
+        size - 18 != entry->length || memcmp(p + 18, entry->name, entry->length))
+        return IFS_FS_CORRUPT;
+    return STOP;
+}
+
 static int follow(BtrfsReader *r, File *f, const DirectorySearch *d)
 {
-    if (d->location.type == ROOT_ITEM)
-        return IFS_FS_UNSUPPORTED; /* nested subvolume */
-    if (d->location.offset || d->location.id < 256)
-        return IFS_FS_CORRUPT;
-    f->id = d->location.id;
+    if (d->location.type == ROOT_ITEM) {
+        if (d->location.id < 256 || d->location.id > UINT64_MAX - 255 ||
+            d->type != 2 || d->location.id == f->tree.owner)
+            return IFS_FS_CORRUPT;
+        /* Snapshots can retain a directory item for a subvolume which was
+         * never linked into that snapshot. Only cross a live parent link. */
+        Key key = {d->location.id, ROOT_BACKREF, f->tree.owner};
+        SubvolumeLink link = {f->id, d};
+        int rc = walk(r, r->roots, NULL, NULL, key, key, false, match_subvolume_link, &link);
+        if (rc != STOP)
+            return rc == IFS_FS_OK ? IFS_FS_UNSUPPORTED : rc;
+        Root root;
+        rc = lookup_root(r, d->location.id, &root);
+        if (rc != IFS_FS_OK)
+            return rc;
+        if (root.directory != 256)
+            return IFS_FS_CORRUPT;
+        f->tree = root.tree;
+        f->id = root.directory;
+    } else {
+        if (d->location.offset || d->location.id < 256)
+            return IFS_FS_CORRUPT;
+        f->id = d->location.id;
+    }
     int rc = inode(r, f->tree, f->id, &f->inode);
     if (rc != IFS_FS_OK)
         return rc;
