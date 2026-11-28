@@ -657,6 +657,15 @@ static const IfsFsVolumeOpsV2 volume_ops = {
     ,.format = format_volume
 #endif
 };
+static int list_snapshot(void *handle,uint32_t index,IfsFsSnapshotV2 *out)
+{
+    Mount *m=acquire(handle);
+    return m?finished(m,btrfs_reader_snapshot(m->reader,index,out)):IFS_FS_INVALID;
+}
+static const IfsFsSnapshotOpsV2 snapshot_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(snapshot_ops),IFS_FS_GROUP_SNAPSHOTS,0u,
+        IFS_FS_SNAPSHOT_LIST},.list=list_snapshot
+};
 #ifndef IFS_BTRFS_FIRMWARE
 static int map_file(void *handle,const char *path,uint64_t first,
                     IfsFsExtentV2 *out,uint32_t capacity,uint32_t *written)
@@ -694,6 +703,7 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
     if (group == IFS_FS_GROUP_VOLUME)
         return &volume_ops.header;
     if (group == IFS_FS_GROUP_METADATA) return &metadata_ops.header;
+    if(group==IFS_FS_GROUP_SNAPSHOTS)return &snapshot_ops.header;
 #ifndef IFS_BTRFS_FIRMWARE
     if(group==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(group==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
@@ -711,7 +721,8 @@ static const IfsFsModuleApiV2 api = {
 #endif
     .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) | IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME) |
-                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)
+                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA) |
+                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_SNAPSHOTS)
 #ifndef IFS_BTRFS_FIRMWARE
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)

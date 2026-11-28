@@ -994,6 +994,28 @@ int btrfs_reader_info(const BtrfsReader *r,IfsFsVolumeInfoV2 *out)
         .free_bytes=r->used<=r->total?r->total-r->used:0u};
     return r->used<=r->total?IFS_FS_OK:IFS_FS_CORRUPT;
 }
+typedef struct {uint32_t skip;IfsFsSnapshotV2 *out;} SnapshotSearch;
+static int snapshot_item(BtrfsReader *r,Key key,const uint8_t *p,uint32_t size,void *context)
+{
+    (void)r;SnapshotSearch *search=context;
+    if(key.type!=ROOT_ITEM || key.id<256u)return IFS_FS_OK;
+    if(size<351u)return IFS_FS_CORRUPT;
+    uint8_t parent=0u;for(unsigned i=0u;i<16u;++i)parent|=p[263u+i];
+    if(!parent || !le32(p+216u))return IFS_FS_OK;
+    if(search->skip){--search->skip;return IFS_FS_OK;}
+    int64_t created;int rc=inode_time(p+339u,&created);
+    if(rc!=IFS_FS_OK || created<0)return IFS_FS_CORRUPT;
+    *search->out=(IfsFsSnapshotV2){.id=key.id,.created_ns=(uint64_t)created};
+    return STOP;
+}
+int btrfs_reader_snapshot(BtrfsReader *r,uint32_t index,IfsFsSnapshotV2 *out)
+{
+    if(!r || !out)return IFS_FS_INVALID;
+    SnapshotSearch search={.skip=index,.out=out};
+    int rc=walk(r,r->roots,NULL,NULL,(Key){256u,ROOT_ITEM,0u},
+        (Key){UINT64_MAX,ROOT_ITEM,UINT64_MAX},false,snapshot_item,&search);
+    return rc==STOP?IFS_FS_OK:rc==IFS_FS_OK?IFS_FS_END:rc;
+}
 void btrfs_reader_close(BtrfsReader *r)
 {
     release(r, r->map);
