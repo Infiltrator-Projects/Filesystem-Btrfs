@@ -5,6 +5,7 @@
 #include "btrfs_reader.h"
 #include <infiltratr/endian.h>
 #include <string.h>
+#include "btrfs_inflate.h"
 
 #define le16 infiltratr_load_le16
 #define le32 infiltratr_load_le32
@@ -787,9 +788,45 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
              hi = d->previous_end < d->end ? d->previous_end : d->end;
     if (hi <= lo)
         return IFS_FS_OK;
-    if (p[16] || p[17] || le16(p + 18))
+    if (p[16] > 1 || p[17] || le16(p + 18))
         return IFS_FS_UNSUPPORTED;
     uint8_t *dest = d->dest + (lo - d->offset);
+    if (p[16] == 1) {
+        /* The file extent may reference a slice of a larger compressed
+         * allocation. Decode the allocation once, then apply its offset. */
+        if (type == 2 || !ram || ram > 128u * 1024u)
+            return IFS_FS_CORRUPT;
+        uint64_t delta = 0;
+        uint8_t *encoded = NULL;
+        const uint8_t *input = p + 21;
+        uint32_t bytes = size - 21;
+        int rc = IFS_FS_OK;
+        if (type == 1) {
+            uint64_t disk = le64(p + 21), stored = le64(p + 29);
+            delta = le64(p + 37);
+            if (!disk || disk % r->sector || !stored || stored % r->sector ||
+                stored > 128u * 1024u || delta > ram || len > ram - delta)
+                return IFS_FS_CORRUPT;
+            if (d->flags & 1u)
+                return IFS_FS_UNSUPPORTED;
+            bytes = (uint32_t)stored;
+            encoded = allocate(r, bytes);
+            if (!encoded)
+                return IFS_FS_NO_MEMORY;
+            rc = checked_data(r, disk, encoded, bytes);
+            input = encoded;
+        }
+        if (rc == IFS_FS_OK) {
+            uint8_t *plain = allocate(r, (size_t)ram);
+            rc = plain ? inflate_btrfs_extent(input, bytes, plain, (size_t)ram, type == 1)
+                       : IFS_FS_NO_MEMORY;
+            if (rc == IFS_FS_OK)
+                memcpy(dest, plain + delta + (lo - k.offset), (size_t)(hi - lo));
+            release(r, plain);
+        }
+        release(r, encoded);
+        return rc;
+    }
     if (type == 0) {
         if (size - 21 != ram)
             return IFS_FS_CORRUPT;
