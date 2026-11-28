@@ -530,6 +530,17 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     f64(sb+188,0x106u); /* mixed groups, default subvol, skinny metadata */
     memcpy(sb+201,dev,sizeof(dev));memcpy(sb+299,label,strlen(label));
     f64(sb+555,UINT64_MAX);
+    /* Seed the first recovery slot with the generation actually published.
+     * The other three slots have no earlier transactions to describe. */
+    uint8_t *backup=sb+811u+2048u;
+    const uint64_t backup_roots[]={addr[1],addr[0],addr[2],addr[4],addr[3],addr[5]};
+    for(unsigned i=0;i<sizeof(backup_roots)/sizeof(backup_roots[0]);++i) {
+        f64(backup+16u*i,backup_roots[i]);
+        f64(backup+16u*i+8u,1u);
+    }
+    f64(backup+96u,total);
+    f64(backup+104u,7u*FMT_NODE);
+    f64(backup+112u,1u);
     fkey(sb+811,256u,228u,FMT_SYSTEM);memcpy(sb+828,system,80u);
     for (unsigned i=mirror_count; i; --i) {
         f64(sb+48,mirrors[i-1]);
