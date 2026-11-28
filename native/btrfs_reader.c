@@ -651,6 +651,125 @@ done:
     release(r, source);
     return rc;
 }
+typedef struct {
+    uint8_t *buffer;
+    uint64_t errors;
+    uint8_t *digests;
+    uint64_t first, end;
+} Scrub;
+
+/* Read each physical copy, including NODATASUM data for which I/O errors
+ * are the only available signal. Check each physical sector once so a
+ * failed primary copy cannot be hidden by ordinary read fallback. */
+static int scrub_copies(BtrfsReader *r, Scrub *s, uint64_t at, bool metadata,
+                        uint64_t generation, unsigned level, const uint8_t *digest)
+{
+    uint32_t length = metadata ? r->node : r->sector;
+    for (unsigned copy = 0; copy < 2; ++copy) {
+        if (r->host.cancelled && r->host.cancelled(r->host.context))
+            return IFS_FS_BUSY;
+        int rc = logical_read_copy(r, at, s->buffer, length, metadata ? 6 : 1, copy);
+        if (rc == IFS_FS_NOT_FOUND && copy)
+            break;
+        if (rc == IFS_FS_IO_ERROR) {
+            ++s->errors;
+            continue;
+        }
+        if (rc != IFS_FS_OK)
+            return rc;
+        if (metadata) {
+            uint32_t items;
+            Tree tree = {at, generation, le64(s->buffer + 88), (uint8_t)level};
+            if (node_valid(r, tree, NULL, NULL, s->buffer, &items) != IFS_FS_OK)
+                ++s->errors;
+        } else if (digest && !btrfs_digest_matches(r->checksum_type, digest, s->buffer, length)) {
+            ++s->errors;
+        }
+    }
+    return IFS_FS_OK;
+}
+
+static int scrub_checksum_item(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size,
+                               void *ctx)
+{
+    Scrub *s = ctx;
+    unsigned width = btrfs_digest_size(r->checksum_type);
+    if (!width || !size || size > r->node || size % width || k.offset % r->sector)
+        return IFS_FS_CORRUPT;
+    uint64_t span = (uint64_t)(size / width) * r->sector;
+    if (span > UINT64_MAX - k.offset)
+        return IFS_FS_CORRUPT;
+    memcpy(s->digests, p, size);
+    s->first = k.offset;
+    s->end = k.offset + span;
+    return STOP;
+}
+static int scrub_allocation(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
+{
+    if (k.type != 168 && k.type != 169)
+        return IFS_FS_OK;
+    if (size < 24 || !le64(p) || !le64(p+8) || le64(p+8) > r->generation ||
+        k.id % r->sector)
+        return IFS_FS_CORRUPT;
+    uint64_t flags = le64(p+16);
+    if (flags & 2) {
+        uint64_t level = k.offset;
+        if (k.type == 168) {
+            if (size < 42 || k.offset != r->node)
+                return IFS_FS_CORRUPT;
+            level = p[41];
+        }
+        if ((flags & 1) || level >= 8)
+            return IFS_FS_CORRUPT;
+        return scrub_copies(r, ctx, k.id, true, le64(p+8), (unsigned)level, NULL);
+    }
+    if (k.type != 168 || !(flags & 1) || !k.offset || k.offset % r->sector ||
+        k.offset > UINT64_MAX - k.id)
+        return IFS_FS_CORRUPT;
+    for (uint64_t off = 0; off < k.offset; off += r->sector) {
+        Scrub *s = ctx;
+        uint64_t at = k.id + off;
+        if (at < s->first || at >= s->end) {
+            Key low = {UINT64_MAX - 9, EXTENT_CSUM, 0};
+            Key high = {low.id, low.type, at};
+            int rc = walk(r, r->checksums, NULL, NULL, low, high, true,
+                          scrub_checksum_item, s);
+            if (rc != STOP && rc != IFS_FS_OK)
+                return rc;
+        }
+        const uint8_t *digest = NULL;
+        if (at >= s->first && at < s->end)
+            digest = s->digests + ((at - s->first) / r->sector) *
+                                  btrfs_digest_size(r->checksum_type);
+        int rc = scrub_copies(r, ctx, at, false, 0, 0, digest);
+        if (rc != IFS_FS_OK)
+            return rc;
+    }
+    return IFS_FS_OK;
+}
+
+int btrfs_reader_scrub(BtrfsReader *r, uint64_t *errors)
+{
+    if (!r || !errors)
+        return IFS_FS_INVALID;
+    int rc = btrfs_reader_check_superblocks(r, errors);
+    if (rc != IFS_FS_OK)
+        return rc;
+    Root allocations;
+    rc = lookup_root(r, 2, &allocations);
+    if (rc != IFS_FS_OK)
+        return rc;
+    Scrub scrub = {.buffer = allocate(r, 2u * r->node), .errors = *errors};
+    if (!scrub.buffer)
+        return IFS_FS_NO_MEMORY;
+    scrub.digests = scrub.buffer + r->node;
+    rc = walk(r, allocations.tree, NULL, NULL, (Key){0},
+              (Key){UINT64_MAX, UINT8_MAX, UINT64_MAX}, false, scrub_allocation, &scrub);
+    *errors = scrub.errors;
+    release(r, scrub.buffer);
+    return rc;
+}
+
 int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
 {
     if(!r || !repairs)return IFS_FS_INVALID;
