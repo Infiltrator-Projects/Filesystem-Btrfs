@@ -400,6 +400,7 @@ typedef struct {
     Tree tree;
     uint64_t id;
     Inode inode;
+    bool subvolume_stub;
 } File;
 typedef struct {
     uint64_t directory;
@@ -432,8 +433,16 @@ static int follow(BtrfsReader *r, File *f, const DirectorySearch *d)
         Key key = {d->location.id, ROOT_BACKREF, f->tree.owner};
         SubvolumeLink link = {f->id, d};
         int rc = walk(r, r->roots, NULL, NULL, key, key, false, match_subvolume_link, &link);
+        if (rc == IFS_FS_OK) {
+            /* Snapshots are nonrecursive. The orphaned child name denotes
+             * an empty directory with no inode or xattrs of its own. */
+            f->inode = (Inode){.mode = 0040755u, .uid = f->inode.uid,
+                               .gid = f->inode.gid, .atime = f->inode.atime};
+            f->subvolume_stub = true;
+            return IFS_FS_OK;
+        }
         if (rc != STOP)
-            return rc == IFS_FS_OK ? IFS_FS_UNSUPPORTED : rc;
+            return rc;
         Root root;
         rc = lookup_root(r, d->location.id, &root);
         if (rc != IFS_FS_OK)
@@ -461,6 +470,7 @@ static int resolve(BtrfsReader *r, const char *path, File *f, const char **name,
 {
     if (!path || path[0] != '/')
         return IFS_FS_INVALID;
+    f->subvolume_stub = false;
     f->tree = r->files;
     f->id = r->root_inode;
     int rc = inode(r, f->tree, f->id, &f->inode);
@@ -477,7 +487,7 @@ static int resolve(BtrfsReader *r, const char *path, File *f, const char **name,
         size_t n = (size_t)(path - start);
         if (!n || n > 255 || (n == 1 && start[0] == '.') || (n == 2 && !memcmp(start, "..", 2)))
             return IFS_FS_INVALID;
-        if ((f->inode.mode & 0170000u) != 0040000u)
+        if (f->subvolume_stub || (f->inode.mode & 0170000u) != 0040000u)
             return IFS_FS_NOT_FOUND;
         DirectorySearch d = {.match = start, .length = (uint32_t)n};
         rc = range(r, f->tree, f->id, DIR_INDEX, dir_item, &d);
@@ -645,6 +655,9 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
         .created_ns=f.inode.otime,.modified_ns=f.inode.mtime,
         .accessed_ns=f.inode.atime,.changed_ns=f.inode.ctime,
         .mode=f.inode.mode,.owner=f.inode.uid,.group=f.inode.gid};
+    if (f.subvolume_stub)
+        out->mask = IFS_FS_METADATA_MODE | IFS_FS_METADATA_OWNER |
+                    IFS_FS_METADATA_GROUP | IFS_FS_METADATA_ACCESSED;
     return IFS_FS_OK;
 }
 typedef struct {
@@ -681,6 +694,8 @@ int btrfs_reader_get_xattr(BtrfsReader *r,const char *path,const char *key,
     if(!length || length>255u)return IFS_FS_INVALID;
     File f;const char *name;size_t n;int rc=resolve(r,path,&f,&name,&n);
     if(rc!=IFS_FS_OK)return rc;
+    if (f.subvolume_stub)
+        return IFS_FS_NOT_FOUND;
     XattrSearch search={.key=key,.key_length=length,.data=data,.capacity=capacity};
     rc=range(r,f.tree,f.id,XATTR_ITEM,xattr_item,&search);
     if(rc!=IFS_FS_OK)return rc;
@@ -712,6 +727,8 @@ int btrfs_reader_list(BtrfsReader *r, const char *path, uint32_t index, IfsFsEnt
         return rc;
     if ((f.inode.mode & 0170000u) != 0040000u)
         return IFS_FS_INVALID;
+    if (f.subvolume_stub)
+        return IFS_FS_END;
     DirectorySearch d = {.skip = index};
     rc = range(r, f.tree, f.id, DIR_INDEX, dir_item, &d);
     if (rc != STOP)
