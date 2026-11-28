@@ -606,6 +606,51 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
 done:
     release(r,raw);release(r,source);return rc;
 }
+/* Compare all in-range mirrors using the same source preference and
+ * address-specific checksum as repair. A stale mirror can be individually
+ * checksum-valid while describing an older committed root. */
+int btrfs_reader_check_superblocks(BtrfsReader *r, uint64_t *errors)
+{
+    if (!r || !errors)
+        return IFS_FS_INVALID;
+    *errors = 0;
+    const uint64_t mirrors[] = {UINT64_C(65536), UINT64_C(64) << 20, UINT64_C(256) << 30};
+    uint8_t *raw = allocate(r, 4096), *source = allocate(r, 4096);
+    int rc = IFS_FS_NO_MEMORY;
+    if (!raw || !source)
+        goto done;
+    bool found = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint64_t at = mirrors[i];
+        if (at > r->device_bytes || 4096 > r->device_bytes - at)
+            continue;
+        if (r->host.cancelled && r->host.cancelled(r->host.context)) {
+            rc = IFS_FS_BUSY;
+            goto done;
+        }
+        rc = ifs_fs_host_read_bytes_v2(&r->host, at, raw, 4096);
+        if (rc != IFS_FS_OK)
+            goto done;
+        if (!found) {
+            if (!mounted_super(r, raw, at)) {
+                ++*errors;
+                continue;
+            }
+            memcpy(source, raw, 4096);
+            found = true;
+        } else {
+            infiltratr_store_le64(source + 48, at);
+            btrfs_seal_super(r->checksum_type, source);
+            if (memcmp(raw, source, 4096))
+                ++*errors;
+        }
+    }
+    rc = IFS_FS_OK;
+done:
+    release(r, raw);
+    release(r, source);
+    return rc;
+}
 int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
 {
     if(!r || !repairs)return IFS_FS_INVALID;

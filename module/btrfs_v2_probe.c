@@ -631,7 +631,8 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
     Mount *m=acquire(handle);if(!m)return IFS_FS_INVALID;
     BtrfsReader *verification=NULL;
     int rc=btrfs_reader_open(&m->host,&verification);
-    if(rc==IFS_FS_CORRUPT){*errors=1u;rc=IFS_FS_OK;}
+    if(rc==IFS_FS_OK)rc=btrfs_reader_check_superblocks(verification,errors);
+    else if(rc==IFS_FS_CORRUPT){*errors=1u;rc=IFS_FS_OK;}
     if(verification)btrfs_reader_close(verification);
     return finished(m,rc);
 }
