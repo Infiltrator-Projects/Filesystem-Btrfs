@@ -6,6 +6,7 @@
 #include <infiltratr/endian.h>
 #include <string.h>
 #include "btrfs_inflate.h"
+#include "btrfs_lzo.h"
 
 #define le16 infiltratr_load_le16
 #define le32 infiltratr_load_le32
@@ -819,10 +820,10 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
              hi = d->previous_end < d->end ? d->previous_end : d->end;
     if (hi <= lo)
         return IFS_FS_OK;
-    if (p[16] > 1 || p[17] || le16(p + 18))
+    if (p[16] > 2 || p[17] || le16(p + 18))
         return IFS_FS_UNSUPPORTED;
     uint8_t *dest = d->dest + (lo - d->offset);
-    if (p[16] == 1) {
+    if (p[16]) {
         /* The file extent may reference a slice of a larger compressed
          * allocation. Decode the allocation once, then apply its offset. */
         if (type == 2 || !ram || ram > 128u * 1024u)
@@ -847,8 +848,12 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
         }
         if (rc == IFS_FS_OK) {
             uint8_t *plain = allocate(r, (size_t)ram);
-            rc = plain ? inflate_btrfs_extent(input, bytes, plain, (size_t)ram, type == 1)
-                       : IFS_FS_NO_MEMORY;
+            if (!plain)
+                rc = IFS_FS_NO_MEMORY;
+            else if (p[16] == 1)
+                rc = inflate_btrfs_extent(input, bytes, plain, (size_t)ram, type == 1);
+            else
+                rc = lzo_btrfs_extent(input, bytes, plain, (size_t)ram, r->sector, type == 1);
             if (rc == IFS_FS_OK)
                 memcpy(dest, plain + delta + (lo - k.offset), (size_t)(hi - lo));
             release(r, plain);
