@@ -12,6 +12,7 @@ unsigned btrfs_digest_size(unsigned type);
 bool btrfs_digest_matches(unsigned type, const uint8_t *expected,
                           const uint8_t *data, size_t bytes);
 void btrfs_seal_super(unsigned type, uint8_t *block);
+int btrfs_reader_trim(BtrfsReader *,uint64_t,uint64_t);
 int btrfs_reader_allocation(BtrfsReader *,uint64_t,IfsFsAllocationRangeV2 *,uint32_t,uint32_t *);
 int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out);
 void btrfs_reader_close(BtrfsReader *reader);

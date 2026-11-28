@@ -668,6 +668,15 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
     if(verification)btrfs_reader_close(verification);
     return finished(m,rc);
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static int trim_volume(void *handle,uint64_t offset,uint64_t length)
+{
+    int rc;
+    Mount *m=begin_mutation(handle,&rc);
+    if(!m)return rc;
+    return finish_mutation(m,btrfs_reader_trim(m->reader,offset,length));
+}
+#endif
 static int scrub_volume(void *handle,uint32_t flags,uint64_t *errors)
 {
     if(!errors || flags)return IFS_FS_INVALID;
@@ -688,13 +697,13 @@ static const IfsFsVolumeOpsV2 volume_ops = {
                IFS_FS_VOLUME_SYNC |
                IFS_FS_VOLUME_CHECK | IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_REPAIR
 #ifndef IFS_BTRFS_FIRMWARE
-               | IFS_FS_VOLUME_FORMAT
+               | IFS_FS_VOLUME_TRIM | IFS_FS_VOLUME_FORMAT
 #endif
     },
     .query = query_volume, .label=volume_label,.set_label=set_volume_label,
     .sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume
 #ifndef IFS_BTRFS_FIRMWARE
-    ,.format = format_volume
+    ,.trim = trim_volume, .format = format_volume
 #endif
 };
 static int list_snapshot(void *handle,uint32_t index,IfsFsSnapshotV2 *out)

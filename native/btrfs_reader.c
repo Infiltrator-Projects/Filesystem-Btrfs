@@ -1348,6 +1348,11 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
             }
             page.chunk=m;
             page.base=base;
+            if (m->logical < 65536) {
+                uint64_t prefix=65536-m->logical;
+                if (prefix > m->length) prefix=m->length;
+                reservation_window(first,base,base+prefix,&page.limit,&reserved);
+            }
             if (end < page.limit)
                 page.limit=end;
             /* A mirror stripe on either DUP replica excludes the same
@@ -1402,6 +1407,52 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
     if (rc!=IFS_FS_OK && rc!=STOP)
         return rc;
     *written=page.count;
+    return IFS_FS_OK;
+}
+
+int btrfs_reader_trim(BtrfsReader *r, uint64_t offset, uint64_t length)
+{
+    if (!r || offset > r->host.volume_bytes || length > r->host.volume_bytes - offset)
+        return IFS_FS_INVALID;
+    uint32_t sector = r->sector;
+    if (offset % sector || length % sector)
+        return IFS_FS_INVALID;
+    if ((r->host.capabilities & IFS_FS_HOST_READ_ONLY) ||
+        !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE))
+        return IFS_FS_ACCESS;
+    if (!(r->host.capabilities & IFS_FS_HOST_DISCARD) || !r->host.discard)
+        return IFS_FS_UNSUPPORTED;
+    if (!length)
+        return IFS_FS_OK;
+    int rc = verify_device_allocations(r);
+    if (rc != IFS_FS_OK)
+        return rc;
+    uint64_t end = offset + length;
+    IfsFsAllocationRangeV2 page[16];
+    while (offset < end) {
+        uint32_t count;
+        rc = btrfs_reader_allocation(r, offset, page, 16, &count);
+        if (rc != IFS_FS_OK)
+            return rc;
+        if (!count)
+            return IFS_FS_CORRUPT;
+        for (unsigned i=0; i<count && offset<end; ++i) {
+            if (r->host.cancelled && r->host.cancelled(r->host.context))
+                return IFS_FS_BUSY;
+            uint64_t bytes = page[i].length;
+            if (page[i].physical_offset != offset || !bytes)
+                return IFS_FS_CORRUPT;
+            if (bytes > end-offset)
+                bytes = end-offset;
+            if (page[i].state == IFS_FS_SPACE_FREE) {
+                if (offset % sector || bytes % sector)
+                    return IFS_FS_CORRUPT;
+                if (r->host.discard(r->host.context, offset, bytes))
+                    return IFS_FS_IO_ERROR;
+            }
+            offset += bytes;
+        }
+    }
     return IFS_FS_OK;
 }
 
