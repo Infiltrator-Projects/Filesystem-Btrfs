@@ -15,85 +15,22 @@ __attribute__((used, retain, section(".ifsmeta"))) static const char ifs_btrfs_v
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-static uint16_t le16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
+#ifndef IFS_BTRFS_FIRMWARE
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static uint64_t le64(const uint8_t *p) { return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32); }
-/* Restrict superblock recognition to feature bits understood by this
- * single-device metadata probe. Mount applies the narrower namespace policy.
- * Incompat bits 12+ introduce zoned/tree/stripe/quota layouts which this
- * reader cannot safely interpret.  RO-compat allows free-space-tree,
- * its valid marker, and verity, but not unrecognized tree layouts. */
-#define IFS_BTRFS_V2_COMPAT_RO_KNOWN UINT64_C(0x7)
-#define IFS_BTRFS_V2_INCOMPAT_KNOWN UINT64_C(0xfff)
+#endif
 static int inspect(const IfsFsHostRuntimeV2 *h, uint32_t *variant, IfsFsVolumeInfoV2 *volume)
 {
-    const uint64_t where = UINT64_C(65536);
-    uint8_t *raw;
-    int rc = IFS_FS_CORRUPT;
-    if (!variant)
-        return IFS_FS_INVALID;
-    *variant = 0u;
-    if (!ifs_fs_host_v2_valid(h))
-        return IFS_FS_INVALID;
-    if (where > h->volume_bytes || 4096u > h->volume_bytes - where)
-        return IFS_FS_NOT_FOUND;
-    raw = h->allocate(h->context, 4096u);
-    if (!raw)
-        return IFS_FS_NO_MEMORY;
-    rc = ifs_fs_host_read_bytes_v2(h, where, raw, 4096u);
-    if (rc != IFS_FS_OK)
-        goto done;
-    rc = IFS_FS_CORRUPT;
-    if (memcmp(raw + 64u, "_BHRfS_M", 8u)) {
-        rc = IFS_FS_NOT_FOUND;
-        goto done;
-    }
-    const uint64_t total = le64(raw + 112u), used = le64(raw + 120u);
-    const uint64_t root = le64(raw + 80u), chunk_root = le64(raw + 88u);
-    const uint64_t log_root = le64(raw + 96u);
-    const uint32_t sectorsize = le32(raw + 144u), nodesize = le32(raw + 148u);
-    uint8_t fsid_nonzero = 0u;
-    for (unsigned i = 0u; i < 16u; ++i)
-        fsid_nonzero |= raw[32u + i];
-    if (le16(raw + 196u) != 0u || le64(raw + 136u) > 1u) {
-        rc = IFS_FS_UNSUPPORTED;
-        goto done;
-    }
-    if (!btrfs_checksum_valid(raw, 4096u) || le64(raw + 48u) != where || !fsid_nonzero || !total ||
-        total > h->volume_bytes || used > total || le64(raw + 136u) != 1u || !le64(raw + 72u) ||
-        !root || !chunk_root || sectorsize < 4096u || sectorsize > 65536u ||
-        (sectorsize & (sectorsize - 1u)) || nodesize < sectorsize || nodesize > 65536u ||
-        (nodesize & (nodesize - 1u)) || (root % sectorsize) || (chunk_root % sectorsize) ||
-        (log_root && (log_root % sectorsize)) || (total % sectorsize) || (used % sectorsize) ||
-        /* On-media B-tree levels are 0..7, including the log tree. */
-        raw[198u] >= 8u || raw[199u] >= 8u || raw[200u] >= 8u)
-        goto done;
-    if ((le64(raw + 180u) & ~IFS_BTRFS_V2_COMPAT_RO_KNOWN) ||
-        (le64(raw + 188u) & ~IFS_BTRFS_V2_INCOMPAT_KNOWN)) {
-        rc = IFS_FS_UNSUPPORTED;
-        goto done;
-    }
-    *variant = 1u;
-    if (volume) {
-        /* Recorded logical bytes_used: a single-device filesystem only.
-         * This is not a verified unallocated-data-extent scan. */
-        *volume = (IfsFsVolumeInfoV2){.structure_bytes = sizeof(*volume),
-                                      .variant = 1u,
-                                      .max_name_bytes = 255u,
-                                      .block_bytes = sectorsize,
-                                      .total_bytes = total,
-                                      .free_bytes = total - used};
-    }
-    rc = IFS_FS_OK;
-done:
-    h->release(h->context, raw);
-    return rc;
+    if(!variant || !ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
+    *variant=0u;
+    BtrfsReader *reader=NULL;int rc=btrfs_reader_open(h,&reader);
+    if(rc!=IFS_FS_OK)return rc;
+    if(volume){volume->structure_bytes=sizeof(*volume);rc=btrfs_reader_info(reader,volume);}
+    if(rc==IFS_FS_OK)*variant=1u;
+    btrfs_reader_close(reader);return rc;
 }
 static int probe(const IfsFsHostRuntimeV2 *h, uint32_t *variant)
 {
