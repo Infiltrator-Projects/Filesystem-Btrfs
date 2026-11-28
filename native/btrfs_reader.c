@@ -514,6 +514,44 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
 done:
     release(r,raw);release(r,source);return rc;
 }
+int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
+{
+    if(!r || !repairs)return IFS_FS_INVALID;
+    *repairs=0u;
+    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
+       !(r->host.capabilities&IFS_FS_HOST_DURABLE) ||
+       !r->host.write_at || !r->host.flush)return IFS_FS_ACCESS;
+    uint8_t *source=allocate(r,4096u),*raw=allocate(r,4096u),*expected=allocate(r,4096u);
+    if(!source || !raw || !expected){release(r,expected);release(r,raw);release(r,source);
+        return IFS_FS_NO_MEMORY;}
+    const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
+        UINT64_C(256)*1024u*1024u*1024u};
+    int rc=IFS_FS_CORRUPT;unsigned found=0u;
+    for(unsigned i=0u;i<3u;++i) {
+        uint64_t at=mirrors[i];if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
+        if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
+           btrfs_checksum_valid(raw,4096u) && !memcmp(raw+32,r->fsid,16u) &&
+           le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
+    }
+    if(!found){rc=IFS_FS_CORRUPT;goto done;}
+    for(unsigned reverse=3u;reverse;--reverse) {
+        uint64_t at=mirrors[reverse-1u];
+        if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        memcpy(expected,source,4096u);infiltratr_store_le64(expected+48,at);
+        infiltratr_store_le32(expected,btrfs_crc32c(expected+32,4096u-32u));
+        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
+        if(!memcmp(raw,expected,4096u))continue;
+        rc=ifs_fs_host_write_bytes_v2(&r->host,at,expected,4096u);
+        if(rc!=IFS_FS_OK)goto done;
+        if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+        ++*repairs;
+    }
+    rc=IFS_FS_OK;
+done:
+    release(r,expected);release(r,raw);release(r,source);return rc;
+}
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
 {
     if(!out || out->structure_bytes<sizeof(*out)) return IFS_FS_INVALID;

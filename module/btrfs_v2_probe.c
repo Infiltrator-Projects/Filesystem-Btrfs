@@ -629,17 +629,24 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
     if(verification)btrfs_reader_close(verification);
     return finished(m,rc);
 }
+static int repair_volume(void *handle,uint32_t flags,uint64_t *repairs)
+{
+    if(!repairs || flags)return IFS_FS_INVALID;
+    *repairs=0u;int rc;Mount *m=begin_mutation(handle,&rc);if(!m)return rc;
+    rc=btrfs_reader_repair_superblocks(m->reader,repairs);
+    return finish_mutation(m,rc);
+}
 static const IfsFsVolumeOpsV2 volume_ops = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2), IFS_FS_GROUP_VOLUME, 0u,
                IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET | IFS_FS_VOLUME_LABEL_SET |
                IFS_FS_VOLUME_SYNC |
-               IFS_FS_VOLUME_CHECK
+               IFS_FS_VOLUME_CHECK | IFS_FS_VOLUME_REPAIR
 #ifndef IFS_BTRFS_FIRMWARE
                | IFS_FS_VOLUME_FORMAT
 #endif
     },
     .query = query_volume, .label=volume_label,.set_label=set_volume_label,
-    .sync=sync_volume,.check=check_volume
+    .sync=sync_volume,.check=check_volume,.repair=repair_volume
 #ifndef IFS_BTRFS_FIRMWARE
     ,.format = format_volume
 #endif
