@@ -1201,6 +1201,8 @@ typedef struct {
     uint64_t base, cursor, limit, previous;
     IfsFsAllocationRangeV2 *out;
     uint32_t count, capacity;
+    uint64_t owned, advertised;
+    bool accounting, have_group;
 } AllocationPage;
 
 static int allocation_span(AllocationPage *p, uint64_t end, unsigned state)
@@ -1223,9 +1225,18 @@ static int allocation_span(AllocationPage *p, uint64_t end, unsigned state)
 
 static int allocation_record(BtrfsReader *r, Key k, const uint8_t *v, uint32_t size, void *ctx)
 {
+    AllocationPage *p = ctx;
+    if (k.type == 192 && p->accounting) {
+        if (p->have_group || size != 24 || k.id != p->chunk->logical ||
+            k.offset != p->chunk->length || le64(v+8) != 256 ||
+            le64(v+16) != p->chunk->flags || le64(v) > k.offset)
+            return IFS_FS_CORRUPT;
+        p->have_group = true;
+        p->advertised = le64(v);
+        return IFS_FS_OK;
+    }
     if (k.type != 168 && k.type != 169)
         return IFS_FS_OK;
-    AllocationPage *p = ctx;
     uint64_t length = k.type == 169 ? r->node : k.offset;
     if (size < 24 || !le64(v) || !length || k.id % r->sector || length % r->sector ||
         k.id < p->previous || length > p->chunk->length - (k.id - p->chunk->logical))
@@ -1237,9 +1248,13 @@ static int allocation_record(BtrfsReader *r, Key k, const uint8_t *v, uint32_t s
     } else if ((flags & 3) != 1 || k.type != 168 || !(p->chunk->flags & 1))
         return IFS_FS_CORRUPT;
     p->previous = k.id + length;
+    if (p->accounting) {
+        p->owned += length; /* nonoverlapping ranges bounded by chunk length */
+        return IFS_FS_OK;
+    }
     uint64_t physical = p->base + (k.id - p->chunk->logical);
     int rc = allocation_span(p, physical, (p->chunk->flags & 1) ?
-                             IFS_FS_SPACE_UNKNOWN : IFS_FS_SPACE_RESERVED);
+                             IFS_FS_SPACE_FREE : IFS_FS_SPACE_RESERVED);
     if (rc == IFS_FS_OK)
         rc = allocation_span(p, physical + length, IFS_FS_SPACE_ALLOCATED);
     return p->cursor == p->limit ? STOP : rc;
@@ -1318,12 +1333,23 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
         if (rc!=IFS_FS_OK)
             return rc;
         uint64_t start=page.chunk->logical;
+        /* The extent tree is authoritative for this supported on-disk layout
+         * (separate block-group trees are excluded at mount). Only classify
+         * gaps after a full block-group scan agrees with its byte accounting. */
+        page.previous=start;
+        page.accounting=true;
+        Key group_low={start,0,0};
+        Key group_high={start+page.chunk->length-1,UINT8_MAX,UINT64_MAX};
+        rc=walk(r,root.tree,NULL,NULL,group_low,group_high,false,allocation_record,&page);
+        if(rc!=IFS_FS_OK)return rc;
+        if(!page.have_group || page.owned!=page.advertised)return IFS_FS_CORRUPT;
+        page.accounting=false;
         page.previous=start;
         Key low={start,0,0}, high={start+(page.limit-page.base)-1,UINT8_MAX,UINT64_MAX};
         rc=walk(r,root.tree,NULL,NULL,low,high,false,allocation_record,&page);
         if (rc==IFS_FS_OK)
             rc=allocation_span(&page,page.limit,(page.chunk->flags & 1) ?
-                               IFS_FS_SPACE_UNKNOWN : IFS_FS_SPACE_RESERVED);
+                               IFS_FS_SPACE_FREE : IFS_FS_SPACE_RESERVED);
     }
     if (rc!=IFS_FS_OK && rc!=STOP)
         return rc;
