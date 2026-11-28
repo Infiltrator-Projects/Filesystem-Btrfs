@@ -27,7 +27,7 @@ add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
   COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/firmware"
   DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c module/btrfs_v2_probe.c
-    native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_checksum.c
+    native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_checksum.c
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)
 add_custom_target(btrfs-firmware DEPENDS "${BTRFS_FIRMWARE_ELF}")
