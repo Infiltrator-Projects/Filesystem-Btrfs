@@ -47,7 +47,7 @@ struct BtrfsReader {
     uint8_t label[256];
     uint32_t sector, node;
     unsigned checksum_type;
-    uint64_t device, device_bytes, generation, root_inode,total,used;
+    uint64_t device, device_bytes, device_allocated, generation, root_inode,total,used;
     Tree roots, files, checksums;
     Mapping *map;
     size_t mappings, capacity;
@@ -1274,6 +1274,50 @@ static void reservation_window(uint64_t first, uint64_t begin, uint64_t end,
         *limit = boundary;
 }
 
+typedef struct {
+    uint64_t bytes, previous_end, stripes;
+} DeviceExtents;
+
+static int account_device_extent(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size,
+                                 void *ctx)
+{
+    DeviceExtents *d = ctx;
+    if (size != 48 || le64(p) != 3 || le64(p+8) != 256 || key.offset < d->previous_end)
+        return IFS_FS_CORRUPT;
+    uint64_t logical = le64(p+16), length = le64(p+24);
+    for (size_t i=0; i<r->mappings; ++i) {
+        const Mapping *m = &r->map[i];
+        if (logical != m->logical || length != m->length)
+            continue;
+        for (unsigned j=0; j<m->stripes; ++j) {
+            if (key.offset == m->physical[j]) {
+                d->bytes += length;
+                d->previous_end = key.offset + length;
+                ++d->stripes;
+                return IFS_FS_OK;
+            }
+        }
+    }
+    return IFS_FS_CORRUPT;
+}
+
+static int verify_device_allocations(BtrfsReader *r)
+{
+    Root devices;
+    int rc = lookup_root(r, 4, &devices);
+    if (rc != IFS_FS_OK)
+        return rc;
+    DeviceExtents d = {0};
+    rc = range(r, devices.tree, r->device, 204, account_device_extent, &d);
+    if (rc != IFS_FS_OK)
+        return rc;
+    uint64_t stripes = 0;
+    for (size_t i=0; i<r->mappings; ++i)
+        stripes += r->map[i].stripes;
+    return d.stripes == stripes && d.bytes == r->device_allocated ?
+           IFS_FS_OK : IFS_FS_CORRUPT;
+}
+
 int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRangeV2 *out,
                             uint32_t capacity, uint32_t *written)
 {
@@ -1324,9 +1368,13 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
     }
     int rc;
     if (reserved || !page.chunk) {
-        /* Unmapped device space needs a device-extent allocator check before
-         * it can be offered as free. Keep that distinction visible to callers. */
-        rc=allocation_span(&page,page.limit,reserved?IFS_FS_SPACE_RESERVED:IFS_FS_SPACE_UNKNOWN);
+        if (!reserved) {
+            /* Both allocation trees must account for exactly the same device
+             * stripes before an unmapped gap can be reused for a new chunk. */
+            rc=verify_device_allocations(r);
+            if(rc!=IFS_FS_OK)return rc;
+        }
+        rc=allocation_span(&page,page.limit,reserved?IFS_FS_SPACE_RESERVED:IFS_FS_SPACE_FREE);
     } else {
         Root root;
         rc=lookup_root(r,2,&root);
@@ -1404,6 +1452,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     r->device = le64(s + 201);
     r->checksum_type = le16(s + 196);
     r->device_bytes = le64(s + 209);
+    r->device_allocated = le64(s + 217);
     r->generation = le64(s + 72);
     r->total=le64(s+112);r->used=le64(s+120);
     if (!r->device || !r->generation || !r->total || r->total>r->host.volume_bytes ||
