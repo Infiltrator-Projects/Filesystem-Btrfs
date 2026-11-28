@@ -11,6 +11,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out);
 void btrfs_reader_close(BtrfsReader *reader);
 int btrfs_reader_info(const BtrfsReader *,IfsFsVolumeInfoV2 *);
 int btrfs_reader_label(const BtrfsReader *,char *,uint32_t,uint32_t *);
+int btrfs_reader_set_label(BtrfsReader *,const char *);
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out);
 int btrfs_reader_readlink(BtrfsReader *,const char *,char *,uint32_t,uint32_t *);
 int btrfs_reader_stat(BtrfsReader *reader, const char *path, IfsFsEntryV2 *out);

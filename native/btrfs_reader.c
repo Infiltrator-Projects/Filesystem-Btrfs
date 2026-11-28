@@ -468,6 +468,51 @@ int btrfs_reader_label(const BtrfsReader *r,char *out,uint32_t capacity,uint32_t
     out[n]=0;*bytes=n;
     return IFS_FS_OK;
 }
+/* A label-only transaction advances the superblock generation and publishes
+ * mirrors from the most distant copy back to the primary. Tree roots may
+ * legitimately predate the superblock transaction. A crash therefore leaves
+ * either the old generation or at least one complete newer mirror, which the
+ * mount path selects by generation. */
+int btrfs_reader_set_label(BtrfsReader *r,const char *label)
+{
+    if(!r || !label)return IFS_FS_INVALID;
+    uint32_t length=0u;while(length<=256u && label[length])++length;
+    if(length>255u)return IFS_FS_INVALID;
+    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
+       !(r->host.capabilities&IFS_FS_HOST_DURABLE) ||
+       !r->host.write_at || !r->host.flush)return IFS_FS_ACCESS;
+    if(r->generation==UINT64_MAX)return IFS_FS_NO_SPACE;
+    uint8_t *source=allocate(r,4096u),*raw=allocate(r,4096u);
+    if(!source || !raw){release(r,raw);release(r,source);return IFS_FS_NO_MEMORY;}
+    const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
+        UINT64_C(256)*1024u*1024u*1024u};
+    int rc=IFS_FS_CORRUPT;unsigned found=0u;
+    for(unsigned i=0u;i<3u;++i) {
+        uint64_t at=mirrors[i];if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);
+        if(rc!=IFS_FS_OK)goto done;
+        if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
+           btrfs_checksum_valid(raw,4096u) && !memcmp(raw+32,r->fsid,16u) &&
+           le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
+    }
+    if(!found){rc=IFS_FS_CORRUPT;goto done;}
+    for(unsigned reverse=3u;reverse;--reverse) {
+        uint64_t at=mirrors[reverse-1u];
+        if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
+        infiltratr_store_le64(raw+72,r->generation+1u);
+        memset(raw+299,0,256u);memcpy(raw+299,label,length);
+        infiltratr_store_le32(raw,btrfs_crc32c(raw+32,4096u-32u));
+        rc=ifs_fs_host_write_bytes_v2(&r->host,at,raw,4096u);
+        if(rc!=IFS_FS_OK)goto done;
+        if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+    }
+    ++r->generation;memset(r->label,0,sizeof(r->label));memcpy(r->label,label,length);
+    rc=IFS_FS_OK;
+done:
+    release(r,raw);release(r,source);return rc;
+}
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
 {
     if(!out || out->structure_bytes<sizeof(*out)) return IFS_FS_INVALID;
@@ -747,7 +792,8 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     int rc=IFS_FS_NO_MEMORY,first_io=IFS_FS_OK,saw_magic=0,have=0;
     uint64_t best_generation=0u;uint8_t selected_fsid[16]={0};
     if(!s || !candidate)goto done;
-    const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u};
+    const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
+        UINT64_C(256)*1024u*1024u*1024u};
     for(unsigned mirror=0u;mirror<sizeof(mirrors)/sizeof(mirrors[0]);++mirror) {
         uint64_t where=mirrors[mirror];
         if(where>r->host.volume_bytes || 4096u>r->host.volume_bytes-where)continue;

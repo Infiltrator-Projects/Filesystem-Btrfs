@@ -41,7 +41,7 @@ static int probe(const IfsFsHostRuntimeV2 *h, uint32_t *variant)
  * completes. A concurrent close returns BUSY rather than freeing live I/O. */
 typedef struct {
     uintptr_t token;
-    unsigned active;
+    unsigned active,mutation;
     BtrfsReader *reader;
     IfsFsVolumeInfoV2 info;
     IfsFsHostRuntimeV2 host;
@@ -153,12 +153,24 @@ static Mount *acquire(void *handle)
 {
     lock_mounts();
     Mount *m = find_mount(handle);
-    if (m && m->active != UINT_MAX)
+    if (m && !m->mutation && m->active != UINT_MAX)
         ++m->active;
     else
         m = NULL;
     unlock_mounts();
     return m;
+}
+static Mount *begin_mutation(void *handle,int *status)
+{
+    lock_mounts();Mount *m=find_mount(handle);
+    if(!m){*status=IFS_FS_INVALID;}
+    else if(m->active || m->mutation){*status=IFS_FS_BUSY;m=NULL;}
+    else {m->mutation=1u;m->active=1u;*status=IFS_FS_OK;}
+    unlock_mounts();return m;
+}
+static int finish_mutation(Mount *m,int rc)
+{
+    lock_mounts();m->active=0u;m->mutation=0u;unlock_mounts();return rc;
 }
 static int finished(Mount *m, int rc)
 {
@@ -197,7 +209,7 @@ static OpenHandle *acquire_open(void *volume,void *token,uint32_t directory,Moun
 {
     lock_mounts();
     Mount *m=find_mount(volume);OpenHandle *state=m?find_open(m,token,directory):NULL;
-    if(!state || state->active || m->active==UINT_MAX)state=NULL;
+    if(!state || state->active || m->mutation || m->active==UINT_MAX)state=NULL;
     else {state->active=1u;++m->active;}
     unlock_mounts();*owner=state?m:NULL;return state;
 }
@@ -581,6 +593,12 @@ static int volume_label(void *handle,char *out,uint32_t capacity,uint32_t *bytes
     Mount *m=acquire(handle);
     return m ? finished(m,btrfs_reader_label(m->reader,out,capacity,bytes)) : IFS_FS_INVALID;
 }
+static int set_volume_label(void *handle,const char *label)
+{
+    int rc;Mount *m=begin_mutation(handle,&rc);if(!m)return rc;
+    rc=btrfs_reader_set_label(m->reader,label);
+    return finish_mutation(m,rc);
+}
 static int sync_volume(void *handle)
 {
     Mount *m=acquire(handle);if(!m)return IFS_FS_INVALID;
@@ -605,13 +623,15 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
 }
 static const IfsFsVolumeOpsV2 volume_ops = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsVolumeOpsV2), IFS_FS_GROUP_VOLUME, 0u,
-               IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET | IFS_FS_VOLUME_SYNC |
+               IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET | IFS_FS_VOLUME_LABEL_SET |
+               IFS_FS_VOLUME_SYNC |
                IFS_FS_VOLUME_CHECK
 #ifndef IFS_BTRFS_FIRMWARE
                | IFS_FS_VOLUME_FORMAT
 #endif
     },
-    .query = query_volume, .label=volume_label,.sync=sync_volume,.check=check_volume
+    .query = query_volume, .label=volume_label,.set_label=set_volume_label,
+    .sync=sync_volume,.check=check_volume
 #ifndef IFS_BTRFS_FIRMWARE
     ,.format = format_volume
 #endif
