@@ -107,10 +107,21 @@ typedef struct {
     unsigned active;
     BtrfsReader *reader;
     IfsFsVolumeInfoV2 info;
+    IfsFsHostRuntimeV2 host;
+    struct OpenHandle *handles;
 } Mount;
+typedef struct OpenHandle {
+    uintptr_t token;
+    unsigned active;
+    uint32_t flags,index,directory;
+    uint64_t size;
+    char *path;
+    struct OpenHandle *next;
+} OpenHandle;
 static Mount mounts[IFS_FS_RO_MAX_SESSIONS_V2];
 static atomic_flag registry_lock = ATOMIC_FLAG_INIT;
 static uintptr_t next_token;
+static uintptr_t next_handle_token;
 static void lock_mounts(void)
 {
     while (atomic_flag_test_and_set_explicit(&registry_lock, memory_order_acquire)) {
@@ -157,7 +168,11 @@ static int mount_volume_impl(const IfsFsHostRuntimeV2 *h, void **handle, IfsFsVo
             if (next_token==UINTPTR_MAX) break;
             token=++next_token ^ (uintptr_t)(void *)mounts;
         }
-        mounts[i] = (Mount){token, 0, reader, measured};
+        mounts[i] = (Mount){.token=token,.reader=reader,.info=measured};
+        size_t supplied=h->structure_bytes<sizeof(mounts[i].host)?
+            h->structure_bytes:sizeof(mounts[i].host);
+        memcpy(&mounts[i].host,h,supplied);
+        mounts[i].host.structure_bytes=(uint32_t)supplied;
         *handle = (void *)mounts[i].token;
         *info = measured;
         break;
@@ -172,7 +187,7 @@ static int unmount_volume(void *handle)
 {
     lock_mounts();
     Mount *m = find_mount(handle);
-    if (!m || m->active) {
+    if (!m || m->active || m->handles) {
         int rc = m ? IFS_FS_BUSY : IFS_FS_INVALID;
         unlock_mounts();
         return rc;
@@ -227,6 +242,125 @@ static int read_file(void *handle, const char *path, uint64_t offset, void *out,
     Mount *m = acquire(handle);
     return m ? finished(m, btrfs_reader_read(m->reader, path, offset, out, bytes)) : IFS_FS_INVALID;
 }
+
+/* Canonical handles retain a path within the immutable mounted generation.
+ * Btrfs tree roots are fixed for this read-only session, so re-resolving that
+ * path cannot cross into a newer transaction. Per-handle serialization keeps
+ * directory cursors exact and makes close race-free. */
+static OpenHandle *find_open(Mount *m,void *token,uint32_t directory)
+{
+    for(OpenHandle *state=m->handles;state;state=state->next)
+        if(state->token==(uintptr_t)token && state->directory==directory)return state;
+    return NULL;
+}
+static OpenHandle *acquire_open(void *volume,void *token,uint32_t directory,Mount **owner)
+{
+    lock_mounts();
+    Mount *m=find_mount(volume);OpenHandle *state=m?find_open(m,token,directory):NULL;
+    if(!state || state->active || m->active==UINT_MAX)state=NULL;
+    else {state->active=1u;++m->active;}
+    unlock_mounts();*owner=state?m:NULL;return state;
+}
+static int finish_open(Mount *m,OpenHandle *state,int rc)
+{
+    lock_mounts();state->active=0u;--m->active;unlock_mounts();return rc;
+}
+static int allocate_open(Mount *m,const char *path,uint32_t flags,uint32_t directory,
+                         uint64_t size,void **out)
+{
+    size_t length=strlen(path);
+    if(length==SIZE_MAX)return IFS_FS_NO_SPACE;
+    OpenHandle *state=m->host.allocate(m->host.context,sizeof(*state));
+    char *copy=state?m->host.allocate(m->host.context,length+1u):NULL;
+    if(!state || !copy) {
+        if(copy)m->host.release(m->host.context,copy);
+        if(state)m->host.release(m->host.context,state);
+        return IFS_FS_NO_MEMORY;
+    }
+    memcpy(copy,path,length+1u);memset(state,0,sizeof(*state));
+    state->path=copy;state->flags=flags;state->directory=directory;state->size=size;
+    lock_mounts();
+    if(next_handle_token==UINTPTR_MAX || !find_mount((void *)m->token)) {
+        unlock_mounts();m->host.release(m->host.context,copy);
+        m->host.release(m->host.context,state);return IFS_FS_BUSY;
+    }
+    state->token=++next_handle_token^(uintptr_t)(void *)mounts;
+    if(!state->token && next_handle_token!=UINTPTR_MAX)
+        state->token=++next_handle_token^(uintptr_t)(void *)mounts;
+    if(!state->token) {
+        unlock_mounts();m->host.release(m->host.context,copy);
+        m->host.release(m->host.context,state);return IFS_FS_BUSY;
+    }
+    state->next=m->handles;m->handles=state;*out=(void *)state->token;
+    unlock_mounts();return IFS_FS_OK;
+}
+static int open_file(void *volume,const char *path,uint32_t flags,void **out)
+{
+    if(!out || !ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
+    *out=NULL;
+    if(flags&~(IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW))return IFS_FS_UNSUPPORTED;
+    Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
+    char name[256];IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),
+        .name=name,.name_capacity=sizeof(name)};
+    int rc=btrfs_reader_stat(m->reader,path,&entry);
+    if(rc==IFS_FS_OK && entry.type!=IFS_FS_ENTRY_FILE)rc=IFS_FS_UNSUPPORTED;
+    if(rc==IFS_FS_OK)rc=allocate_open(m,path,flags,0u,entry.size_bytes,out);
+    return finished(m,rc);
+}
+static int open_directory(void *volume,const char *path,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
+    char name[256];IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),
+        .name=name,.name_capacity=sizeof(name)};
+    int rc=btrfs_reader_stat(m->reader,path,&entry);
+    if(rc==IFS_FS_OK && entry.type!=IFS_FS_ENTRY_DIRECTORY)rc=IFS_FS_INVALID;
+    if(rc==IFS_FS_OK)rc=allocate_open(m,path,IFS_FS_OPEN_READ,1u,0u,out);
+    return finished(m,rc);
+}
+static int close_open(void *volume,void *token,uint32_t directory)
+{
+    lock_mounts();Mount *m=find_mount(volume);OpenHandle **link=m?&m->handles:NULL;
+    while(link && *link && ((*link)->token!=(uintptr_t)token ||
+          (*link)->directory!=directory))link=&(*link)->next;
+    if(!link || !*link || (*link)->active) {
+        int rc=link&&*link?IFS_FS_BUSY:IFS_FS_INVALID;unlock_mounts();return rc;
+    }
+    OpenHandle *state=*link;IfsFsHostRuntimeV2 host=m->host;
+    *link=state->next;unlock_mounts();
+    host.release(host.context,state->path);
+    host.release(host.context,state);return IFS_FS_OK;
+}
+static int close_file(void *volume,void *file){return close_open(volume,file,0u);}
+static int close_directory(void *volume,void *cursor){return close_open(volume,cursor,1u);}
+static int pread_file(void *volume,void *file,uint64_t offset,void *destination,
+                      uint32_t capacity,uint32_t *read_bytes)
+{
+    if(!read_bytes || (!destination && capacity))return IFS_FS_INVALID;
+    *read_bytes=0u;
+    Mount *m;OpenHandle *state=acquire_open(volume,file,0u,&m);
+    if(!state)return IFS_FS_INVALID;
+    uint32_t take=offset>=state->size?0u:
+        (state->size-offset<capacity?(uint32_t)(state->size-offset):capacity);
+    int rc=take?btrfs_reader_read(m->reader,state->path,offset,destination,take):IFS_FS_OK;
+    if(rc==IFS_FS_OK)*read_bytes=take;
+    return finish_open(m,state,rc);
+}
+static int next_directory(void *volume,void *cursor,IfsFsEntryV2 *entry)
+{
+    Mount *m;OpenHandle *state=acquire_open(volume,cursor,1u,&m);
+    if(!state)return IFS_FS_INVALID;
+    int rc=btrfs_reader_list(m->reader,state->path,state->index,entry);
+    if(rc==IFS_FS_OK)++state->index;
+    return finish_open(m,state,rc);
+}
+static const IfsFsHandlesV2 handle_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(handle_ops),IFS_FS_GROUP_HANDLES,0u,
+             IFS_FS_HANDLE_OPEN|IFS_FS_HANDLE_READ|IFS_FS_HANDLE_DIR},
+    .open=open_file,.close=close_file,.pread=pread_file,
+    .open_dir=open_directory,.next_dir=next_directory,.close_dir=close_directory
+};
 /* Pin the mounted reader for metadata I/O just as for file reads. */
 static int get_metadata(void *handle,const char *path,IfsFsMetadataV2 *out)
 {
@@ -235,7 +369,7 @@ static int get_metadata(void *handle,const char *path,IfsFsMetadataV2 *out)
 }
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
-             IFS_FS_META_GET_MODE},
+             IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE},
     .get=get_metadata
 };
 #ifndef IFS_BTRFS_FIRMWARE
@@ -528,6 +662,8 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
         return NULL;
     if (group == IFS_FS_GROUP_CORE)
         return &core.header;
+    if (group == IFS_FS_GROUP_HANDLES)
+        return &handle_ops.header;
     if (group == IFS_FS_GROUP_VOLUME)
         return &volume_ops.header;
     if (group == IFS_FS_GROUP_METADATA) return &metadata_ops.header;
@@ -545,7 +681,8 @@ static const IfsFsModuleApiV2 api = {
 #else
     .runtime_profiles = IFS_FS_PROFILE_HOSTED,
 #endif
-    .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) | IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME) |
+    .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES) |
+                  IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) | IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA)
 #ifndef IFS_BTRFS_FIRMWARE
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)

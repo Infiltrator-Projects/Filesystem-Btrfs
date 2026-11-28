@@ -283,15 +283,31 @@ static int lookup_root(BtrfsReader *r, uint64_t id, Root *out)
 typedef struct {
     uint64_t size, flags;
     uint32_t mode, uid, gid;
+    int64_t atime,ctime,mtime,otime;
 } Inode;
+static int inode_time(const uint8_t *p,int64_t *out)
+{
+    const int64_t second=(int64_t)le64(p);const uint32_t nanosecond=le32(p+8);
+    const int64_t scale=INT64_C(1000000000);
+    if(nanosecond>=1000000000u || second>INT64_MAX/scale ||
+       second<INT64_MIN/scale)return IFS_FS_CORRUPT;
+    int64_t value=second*scale;
+    if(value>INT64_MAX-(int64_t)nanosecond)return IFS_FS_CORRUPT;
+    *out=value+(int64_t)nanosecond;return IFS_FS_OK;
+}
 static int read_inode(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
 {
     (void)r;
     (void)k;
     if (size != 160)
         return IFS_FS_CORRUPT;
-    *(Inode *)ctx = (Inode){.size=le64(p + 16), .flags=le64(p + 64),
+    Inode *out=ctx;
+    *out=(Inode){.size=le64(p + 16), .flags=le64(p + 64),
         .mode=le32(p + 52), .uid=le32(p + 44), .gid=le32(p + 48)};
+    if(inode_time(p+112,&out->atime)!=IFS_FS_OK ||
+       inode_time(p+124,&out->ctime)!=IFS_FS_OK ||
+       inode_time(p+136,&out->mtime)!=IFS_FS_OK ||
+       inode_time(p+148,&out->otime)!=IFS_FS_OK)return IFS_FS_CORRUPT;
     return STOP;
 }
 static int inode(BtrfsReader *r, Tree tree, uint64_t id, Inode *out)
@@ -460,7 +476,12 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
     size_t length;
     int rc=resolve(r,path,&f,&name,&length);
     if(rc) return rc;
-    *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),.mask=IFS_FS_META_GET_MODE,
+    *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
+        .mask=IFS_FS_METADATA_CREATED|IFS_FS_METADATA_MODIFIED|
+              IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED|
+              IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP,
+        .created_ns=f.inode.otime,.modified_ns=f.inode.mtime,
+        .accessed_ns=f.inode.atime,.changed_ns=f.inode.ctime,
         .mode=f.inode.mode,.owner=f.inode.uid,.group=f.inode.gid};
     return IFS_FS_OK;
 }
