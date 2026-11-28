@@ -804,8 +804,31 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
         return IFS_FS_CORRUPT;
     if (type == 2)
         return IFS_FS_OK; /* unwritten reservation */
-    if (d->flags & 1u)
-        return IFS_FS_UNSUPPORTED; /* NODATASUM */
+    if (d->flags & 1u) {
+        /* NODATASUM extents have no checksum item. An I/O failure can
+         * select the other DUP stripe, but successful reads have no data
+         * checksum to adjudicate differences between the two copies. */
+        uint64_t at = disk + delta + (lo - k.offset);
+        while (lo < hi) {
+            if (r->host.cancelled && r->host.cancelled(r->host.context))
+                return IFS_FS_BUSY;
+            uint32_t count = r->sector - (uint32_t)(at % r->sector);
+            if (hi - lo < count)
+                count = (uint32_t)(hi - lo);
+            int rc = logical_read_copy(r, at, dest, count, 1, 0);
+            if (rc == IFS_FS_IO_ERROR) {
+                int alternate = logical_read_copy(r, at, dest, count, 1, 1);
+                if (alternate != IFS_FS_NOT_FOUND)
+                    rc = alternate;
+            }
+            if (rc != IFS_FS_OK)
+                return rc;
+            lo += count;
+            at += count;
+            dest += count;
+        }
+        return IFS_FS_OK;
+    }
     return checked_data(r, disk + delta + (lo - k.offset), dest, hi - lo);
 }
 static int read_contents(BtrfsReader *r,const File *f,uint64_t offset,void *out,uint32_t bytes)
