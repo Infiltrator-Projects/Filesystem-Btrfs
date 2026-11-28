@@ -440,6 +440,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     }
     uint64_t now=h->realtime_ns?h->realtime_ns(h->context)/1000000000ull:0u;
     const uint64_t total=h->volume_bytes;
+    const uint64_t mirrors[]={UINT64_C(65536), UINT64_C(64)<<20, UINT64_C(256)<<30};
+    unsigned mirror_count=0;
+    while (mirror_count < sizeof(mirrors)/sizeof(mirrors[0]) &&
+           mirrors[mirror_count] <= total && sizeof(sb) <= total-mirrors[mirror_count])
+        ++mirror_count;
     const uint64_t owners[]={3u,1u,2u,4u,5u,7u,FMT_RELOC};
     const uint64_t addr[]={FMT_SYSTEM,FMT_MIXED,FMT_MIXED+FMT_NODE,
         FMT_MIXED+2u*FMT_NODE,FMT_MIXED+3u*FMT_NODE,
@@ -450,9 +455,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
 #define ITEM(o,t,f,n) do {v=leaf_item(leaf,(o),(t),(f),(n)); \
     if(!v){rc=IFS_FS_CORRUPT;goto done;}}while(0)
 #define COMMIT() do {rc=leaf_commit(h,leaf);if(rc!=IFS_FS_OK)goto done;}while(0)
-    /* Clear both mirrors before changing the referenced trees. */
-    rc=fwrite_at(h,65536u,sb,sizeof(sb));if(rc!=IFS_FS_OK)goto done;
-    rc=fwrite_at(h,64ull*1024u*1024u,sb,sizeof(sb));if(rc!=IFS_FS_OK)goto done;
+    /* Retire every old mirror before reusing its referenced tree blocks. */
+    for (unsigned i=0; i<mirror_count; ++i) {
+        rc=fwrite_at(h,mirrors[i],sb,sizeof(sb));
+        if(rc!=IFS_FS_OK)goto done;
+    }
     if(h->flush(h->context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
     chunk_record(system,ids,FMT_SYSTEM,FMT_SYSTEM_LEN,2u);
     chunk_record(mixed,ids,FMT_MIXED,FMT_MIXED_LEN,5u);
@@ -524,16 +531,21 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     memcpy(sb+201,dev,sizeof(dev));memcpy(sb+299,label,strlen(label));
     f64(sb+555,UINT64_MAX);
     fkey(sb+811,256u,228u,FMT_SYSTEM);memcpy(sb+828,system,80u);
-    f64(sb+48,64ull*1024u*1024u);f32(sb,btrfs_crc32c(sb+32,sizeof(sb)-32u));
-    rc=fwrite_at(h,64ull*1024u*1024u,sb,sizeof(sb));if(rc!=IFS_FS_OK)goto done;
-    if(h->flush(h->context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
-    f64(sb+48,65536u);f32(sb,btrfs_crc32c(sb+32,sizeof(sb)-32u));
-    rc=fwrite_at(h,65536u,sb,sizeof(sb));if(rc!=IFS_FS_OK)goto done;
-    if(h->flush(h->context)!=0) {
-        memset(sb,0,sizeof(sb));
-        (void)ifs_fs_host_write_bytes_v2(h,65536u,sb,sizeof(sb));
-        (void)ifs_fs_host_write_bytes_v2(h,64ull*1024u*1024u,sb,sizeof(sb));
-        (void)h->flush(h->context);rc=IFS_FS_IO_ERROR;goto done;
+    for (unsigned i=mirror_count; i; --i) {
+        f64(sb+48,mirrors[i-1]);
+        btrfs_seal_super(0,sb);
+        rc=fwrite_at(h,mirrors[i-1],sb,sizeof(sb));
+        if(rc!=IFS_FS_OK)goto done;
+        if(h->flush(h->context)!=0) {
+            if(i==1) {
+                memset(sb,0,sizeof(sb));
+                for(unsigned j=0;j<mirror_count;++j)
+                    (void)ifs_fs_host_write_bytes_v2(h,mirrors[j],sb,sizeof(sb));
+                (void)h->flush(h->context);
+            }
+            rc=IFS_FS_IO_ERROR;
+            goto done;
+        }
     }
     BtrfsReader *reader=NULL;
     rc=btrfs_reader_open(h,&reader);
@@ -553,7 +565,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(variant!=1u || flags || h->logical_sector_bytes>FMT_SECTOR ||
        h->volume_bytes%FMT_NODE || h->volume_bytes<128ull*1024u*1024u ||
-       h->volume_bytes>16ull*1024u*1024u*1024u)return IFS_FS_UNSUPPORTED;
+       h->volume_bytes>(uint64_t)INT64_MAX)return IFS_FS_UNSUPPORTED;
     if(!label)label="";
     if(strlen(label)>255u || strchr(label,'/'))return IFS_FS_INVALID;
     if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))return IFS_FS_BUSY;
@@ -575,7 +587,7 @@ static int format_profile(IfsFsFormatProfileV2 *profile)
         .layout=IFS_FS_LAYOUT_MULTI_EXTENT,
         .minimum_bytes=128ull*1024u*1024u,
         .recommended_bytes=1024ull*1024u*1024u,
-        .maximum_bytes=16ull*1024u*1024u*1024u};
+        .maximum_bytes=(uint64_t)INT64_MAX & ~(uint64_t)(FMT_SECTOR-1u)};
     return IFS_FS_OK;
 }
 static const IfsFsFormatProfileOpsV2 format_profile_ops={
