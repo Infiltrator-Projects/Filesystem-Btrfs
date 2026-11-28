@@ -150,10 +150,25 @@ static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
     }
     return IFS_FS_CORRUPT;
 }
-static int logical_read(BtrfsReader *r, uint64_t at, void *out, uint32_t size,
-                        uint64_t kind)
+static int read_verified_sector(BtrfsReader *r, uint64_t at, uint8_t *out,
+                                uint32_t checksum)
 {
-    return logical_read_copy(r, at, out, size, kind, 0u);
+    int failure = IFS_FS_CORRUPT;
+    for (unsigned replica = 0; replica < 2; ++replica) {
+        int rc = logical_read_copy(r, at, out, r->sector, 1, replica);
+        if (rc == IFS_FS_NOT_FOUND)
+            break;
+        if (rc == IFS_FS_OK) {
+            if (btrfs_crc32c(out, r->sector) == checksum)
+                return IFS_FS_OK;
+            failure = IFS_FS_CORRUPT;
+        } else if (rc == IFS_FS_IO_ERROR) {
+            failure = rc;
+        } else {
+            return rc;
+        }
+    }
+    return failure;
 }
 
 /* Reject damaged metadata before traversing any key or returning a pointer.
@@ -705,11 +720,12 @@ static int checked_sectors(BtrfsReader *r, Key k, const uint8_t *p, uint32_t siz
         return IFS_FS_CORRUPT;
     while (d->at < d->end && d->at - k.offset < span) {
         uint64_t skip = d->at % r->sector, base = d->at - skip;
-        int rc = logical_read(r, base, d->sector, r->sector, 1);
+        if (r->host.cancelled && r->host.cancelled(r->host.context))
+            return IFS_FS_BUSY;
+        uint32_t checksum = le32(p + 4 * ((base - k.offset) / r->sector));
+        int rc = read_verified_sector(r, base, d->sector, checksum);
         if (rc != IFS_FS_OK)
             return rc;
-        if (btrfs_crc32c(d->sector, r->sector) != le32(p + 4 * ((base - k.offset) / r->sector)))
-            return IFS_FS_CORRUPT;
         uint64_t n = r->sector - skip < d->end - d->at ? r->sector - skip : d->end - d->at;
         memcpy(d->dest, d->sector + skip, (size_t)n);
         d->dest += n;
