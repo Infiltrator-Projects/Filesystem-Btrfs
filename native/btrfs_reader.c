@@ -1196,6 +1196,141 @@ int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
     return m.count?IFS_FS_OK:IFS_FS_END;
 }
 
+typedef struct {
+    const Mapping *chunk;
+    uint64_t base, cursor, limit, previous;
+    IfsFsAllocationRangeV2 *out;
+    uint32_t count, capacity;
+} AllocationPage;
+
+static int allocation_span(AllocationPage *p, uint64_t end, unsigned state)
+{
+    if (end > p->limit)
+        end = p->limit;
+    if (end <= p->cursor)
+        return IFS_FS_OK;
+    uint64_t length = end - p->cursor;
+    if (p->count && p->out[p->count-1].state == state)
+        p->out[p->count-1].length += length;
+    else {
+        if (p->count == p->capacity)
+            return STOP;
+        p->out[p->count++] = (IfsFsAllocationRangeV2){p->cursor,length,state,0};
+    }
+    p->cursor = end;
+    return IFS_FS_OK;
+}
+
+static int allocation_record(BtrfsReader *r, Key k, const uint8_t *v, uint32_t size, void *ctx)
+{
+    if (k.type != 168 && k.type != 169)
+        return IFS_FS_OK;
+    AllocationPage *p = ctx;
+    uint64_t length = k.type == 169 ? r->node : k.offset;
+    if (size < 24 || !le64(v) || !length || k.id % r->sector || length % r->sector ||
+        k.id < p->previous || length > p->chunk->length - (k.id - p->chunk->logical))
+        return IFS_FS_CORRUPT;
+    uint64_t flags = le64(v+16);
+    if ((flags & 3) == 2) {
+        if (!(p->chunk->flags & 6) || length != r->node)
+            return IFS_FS_CORRUPT;
+    } else if ((flags & 3) != 1 || k.type != 168 || !(p->chunk->flags & 1))
+        return IFS_FS_CORRUPT;
+    p->previous = k.id + length;
+    uint64_t physical = p->base + (k.id - p->chunk->logical);
+    int rc = allocation_span(p, physical, (p->chunk->flags & 1) ?
+                             IFS_FS_SPACE_UNKNOWN : IFS_FS_SPACE_RESERVED);
+    if (rc == IFS_FS_OK)
+        rc = allocation_span(p, physical + length, IFS_FS_SPACE_ALLOCATED);
+    return p->cursor == p->limit ? STOP : rc;
+}
+
+static void reservation_window(uint64_t first, uint64_t begin, uint64_t end,
+                               uint64_t *limit, bool *reserved)
+{
+    if (first >= end)
+        return;
+    uint64_t boundary = begin;
+    if (first >= begin) {
+        *reserved = true;
+        boundary = end;
+    }
+    if (boundary < *limit)
+        *limit = boundary;
+}
+
+int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRangeV2 *out,
+                            uint32_t capacity, uint32_t *written)
+{
+    if (!written)
+        return IFS_FS_INVALID;
+    *written = 0;
+    if (!r || !out || !capacity || first > r->host.volume_bytes)
+        return IFS_FS_INVALID;
+    if (first == r->host.volume_bytes)
+        return IFS_FS_END;
+    AllocationPage page = {.cursor=first, .limit=r->host.volume_bytes, .out=out, .capacity=capacity};
+    bool reserved = false;
+    reservation_window(first, r->device_bytes, r->host.volume_bytes, &page.limit, &reserved);
+    reservation_window(first, 0, UINT64_C(1)<<20, &page.limit, &reserved);
+    const uint64_t mirrors[] = {UINT64_C(65536), UINT64_C(64)<<20, UINT64_C(256)<<30};
+    for (unsigned i=0; i<3; ++i)
+        reservation_window(first, mirrors[i], mirrors[i]+65536, &page.limit, &reserved);
+    for (size_t i=0; i<r->mappings; ++i) {
+        const Mapping *m = &r->map[i];
+        for (unsigned j=0; j<m->stripes; ++j) {
+            uint64_t base=m->physical[j], end=base+m->length;
+            if (first >= end)
+                continue;
+            if (first < base) {
+                if (base < page.limit)
+                    page.limit = base;
+                continue;
+            }
+            page.chunk=m;
+            page.base=base;
+            if (end < page.limit)
+                page.limit=end;
+            /* A mirror stripe on either DUP replica excludes the same
+             * logical stripe on its sibling from ordinary allocation. */
+            for (unsigned sibling=0; sibling<m->stripes; ++sibling) {
+                uint64_t other=m->physical[sibling];
+                for (unsigned n=0; n<3; ++n) {
+                    uint64_t lo=mirrors[n], hi=lo+65536;
+                    if (lo >= other+m->length || hi <= other)
+                        continue;
+                    if (lo < other) lo=other;
+                    if (hi > other+m->length) hi=other+m->length;
+                    reservation_window(first, base+(lo-other), base+(hi-other),
+                                       &page.limit, &reserved);
+                }
+            }
+        }
+    }
+    int rc;
+    if (reserved || !page.chunk) {
+        /* Unmapped device space needs a device-extent allocator check before
+         * it can be offered as free. Keep that distinction visible to callers. */
+        rc=allocation_span(&page,page.limit,reserved?IFS_FS_SPACE_RESERVED:IFS_FS_SPACE_UNKNOWN);
+    } else {
+        Root root;
+        rc=lookup_root(r,2,&root);
+        if (rc!=IFS_FS_OK)
+            return rc;
+        uint64_t start=page.chunk->logical;
+        page.previous=start;
+        Key low={start,0,0}, high={start+(page.limit-page.base)-1,UINT8_MAX,UINT64_MAX};
+        rc=walk(r,root.tree,NULL,NULL,low,high,false,allocation_record,&page);
+        if (rc==IFS_FS_OK)
+            rc=allocation_span(&page,page.limit,(page.chunk->flags & 1) ?
+                               IFS_FS_SPACE_UNKNOWN : IFS_FS_SPACE_RESERVED);
+    }
+    if (rc!=IFS_FS_OK && rc!=STOP)
+        return rc;
+    *written=page.count;
+    return IFS_FS_OK;
+}
+
 int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
 {
     *out = NULL;

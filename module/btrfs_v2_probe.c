@@ -707,6 +707,19 @@ static const IfsFsSnapshotOpsV2 snapshot_ops={
         IFS_FS_SNAPSHOT_LIST},.list=list_snapshot
 };
 #ifndef IFS_BTRFS_FIRMWARE
+static int allocation_map(void *handle,uint64_t first,IfsFsAllocationRangeV2 *out,
+                          uint32_t capacity,uint32_t *written)
+{
+    if(!written)return IFS_FS_INVALID;
+    *written=0;
+    Mount *m=acquire(handle);
+    return m ? finished(m,btrfs_reader_allocation(m->reader,first,out,capacity,written))
+             : IFS_FS_INVALID;
+}
+static const IfsFsAllocationOpsV2 allocation_ops={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(allocation_ops),IFS_FS_GROUP_ALLOCATION,0,
+             IFS_FS_ALLOCATION_MAP},.map=allocation_map
+};
 static int map_file(void *handle,const char *path,uint64_t first,
                     IfsFsExtentV2 *out,uint32_t capacity,uint32_t *written)
 {
@@ -745,6 +758,7 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
     if (group == IFS_FS_GROUP_METADATA) return &metadata_ops.header;
     if(group==IFS_FS_GROUP_SNAPSHOTS)return &snapshot_ops.header;
 #ifndef IFS_BTRFS_FIRMWARE
+    if(group==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
     if(group==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(group==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
 #endif
@@ -764,6 +778,7 @@ static const IfsFsModuleApiV2 api = {
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_SNAPSHOTS)
 #ifndef IFS_BTRFS_FIRMWARE
+                  |IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
 #endif
