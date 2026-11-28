@@ -44,7 +44,7 @@ struct BtrfsReader {
     uint8_t fsid[16], device_uuid[16];
     uint8_t label[256];
     uint32_t sector, node;
-    uint64_t device, generation, root_inode,total,used;
+    uint64_t device, device_bytes, generation, root_inode,total,used;
     Tree roots, files, checksums;
     Mapping *map;
     size_t mappings, capacity;
@@ -93,8 +93,8 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         if (le64(stripe) != r->device || memcmp(stripe + 16, r->device_uuid, 16))
             return IFS_FS_CORRUPT;
         m.physical[i] = le64(stripe + 8);
-        if (m.physical[i] % r->sector || m.physical[i] > r->host.volume_bytes ||
-            m.length > r->host.volume_bytes - m.physical[i])
+        if (m.physical[i] % r->sector || m.physical[i] > r->device_bytes ||
+            m.length > r->device_bytes - m.physical[i])
             return IFS_FS_CORRUPT;
     }
     if (m.stripes == 2 && m.physical[0] < m.physical[1] + m.length &&
@@ -553,7 +553,7 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         UINT64_C(256)*1024u*1024u*1024u};
     int rc=IFS_FS_CORRUPT;unsigned found=0u;
     for(unsigned i=0u;i<3u;++i) {
-        uint64_t at=mirrors[i];if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);
         if(rc!=IFS_FS_OK)goto done;
         if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
@@ -563,7 +563,7 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
     for(unsigned reverse=3u;reverse;--reverse) {
         uint64_t at=mirrors[reverse-1u];
-        if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
         memset(raw+299,0,256u);memcpy(raw+299,label,length);
         infiltratr_store_le32(raw,btrfs_crc32c(raw+32,4096u-32u));
@@ -591,7 +591,7 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
         UINT64_C(256)*1024u*1024u*1024u};
     int rc=IFS_FS_CORRUPT;unsigned found=0u;
     for(unsigned i=0u;i<3u;++i) {
-        uint64_t at=mirrors[i];if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
         if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
            btrfs_checksum_valid(raw,4096u) && !memcmp(raw+32,r->fsid,16u) &&
@@ -600,7 +600,7 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
     for(unsigned reverse=3u;reverse;--reverse) {
         uint64_t at=mirrors[reverse-1u];
-        if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
+        if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         memcpy(expected,source,4096u);infiltratr_store_le64(expected+48,at);
         infiltratr_store_le32(expected,btrfs_crc32c(expected+32,4096u-32u));
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
@@ -953,6 +953,12 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
         if(le16(candidate+196) || !btrfs_checksum_valid(candidate,4096u) ||
            le64(candidate+48)!=where || candidate[198]>=8u ||
            candidate[199]>=8u || candidate[200]>=8u)continue;
+        /* The supplied partition can have unused space after this member.
+         * A mirror must fit inside the size recorded in its device item. */
+        uint64_t member_bytes = le64(candidate + 209);
+        if (member_bytes > r->host.volume_bytes || where > member_bytes ||
+            4096u > member_bytes - where)
+            continue;
         if(have && memcmp(selected_fsid,candidate+32,16u)){rc=IFS_FS_CORRUPT;goto done;}
         uint64_t generation=le64(candidate+72);
         if(!have || generation>best_generation) {
@@ -965,6 +971,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     r->sector = le32(s + 144);
     r->node = le32(s + 148);
     r->device = le64(s + 201);
+    r->device_bytes = le64(s + 209);
     r->generation = le64(s + 72);
     r->total=le64(s+112);r->used=le64(s+120);
     if (!r->device || !r->generation || !r->total || r->total>r->host.volume_bytes ||
