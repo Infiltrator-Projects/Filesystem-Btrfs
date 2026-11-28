@@ -15,6 +15,7 @@ int btrfs_reader_set_label(BtrfsReader *,const char *);
 int btrfs_reader_repair_superblocks(BtrfsReader *,uint64_t *);
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out);
 int btrfs_reader_get_xattr(BtrfsReader *,const char *,const char *,void *,uint32_t,uint32_t *);
+int btrfs_reader_get_acl(BtrfsReader *,const char *,void *,uint32_t,uint32_t *);
 int btrfs_reader_readlink(BtrfsReader *,const char *,char *,uint32_t,uint32_t *);
 int btrfs_reader_stat(BtrfsReader *reader, const char *path, IfsFsEntryV2 *out);
 int btrfs_reader_list(BtrfsReader *reader, const char *path, uint32_t index, IfsFsEntryV2 *out);

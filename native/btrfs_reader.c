@@ -609,6 +609,13 @@ int btrfs_reader_get_xattr(BtrfsReader *r,const char *path,const char *key,
     if(!search.found)return IFS_FS_NOT_FOUND;
     *bytes=search.bytes;return IFS_FS_OK;
 }
+int btrfs_reader_get_acl(BtrfsReader *r,const char *path,void *data,
+                         uint32_t capacity,uint32_t *bytes)
+{
+    /* Btrfs stores the POSIX access ACL as an ordinary native xattr. Keep its
+     * versioned little-endian payload intact for the Common security layer. */
+    return btrfs_reader_get_xattr(r,path,"system.posix_acl_access",data,capacity,bytes);
+}
 int btrfs_reader_stat(BtrfsReader *r, const char *path, IfsFsEntryV2 *out)
 {
     File f;

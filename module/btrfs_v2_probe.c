@@ -332,11 +332,17 @@ static int get_xattr(void *handle,const char *path,const char *key,void *data,
     return m?finished(m,btrfs_reader_get_xattr(m->reader,path,key,data,capacity,bytes)):
         IFS_FS_INVALID;
 }
+static int get_acl(void *handle,const char *path,void *data,uint32_t capacity,uint32_t *bytes)
+{
+    Mount *m=acquire(handle);
+    return m?finished(m,btrfs_reader_get_acl(m->reader,path,data,capacity,bytes)):
+        IFS_FS_INVALID;
+}
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
              IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|
-             IFS_FS_META_GET_XATTR},
-    .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr
+             IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL},
+    .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr,.get_acl=get_acl
 };
 #ifndef IFS_BTRFS_FIRMWARE
 /* Single-device mixed-block-group native formatter. All addresses are
