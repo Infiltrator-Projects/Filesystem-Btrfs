@@ -3,6 +3,7 @@
 #include <infiltratr/endian.h>
 #include <string.h>
 #include "btrfs_sha256.h"
+#include "btrfs_blake2.h"
 
 uint32_t btrfs_crc32c(const uint8_t *data, size_t length)
 {
@@ -75,12 +76,14 @@ static uint64_t xxhash64(const uint8_t *p, size_t bytes)
 
 unsigned btrfs_digest_size(unsigned type)
 {
-    return type == 0 ? 4u : type == 1 ? 8u : type == 2 ? 32u : 0u;
+    return type == 0 ? 4u : type == 1 ? 8u : type <= 3 ? 32u : 0u;
 }
 
 static void btrfs_digest(unsigned type, const uint8_t *data, size_t bytes, uint8_t *out)
 {
-    if (type == 2)
+    if (type == 3)
+        btrfs_blake2b256(data, bytes, out);
+    else if (type == 2)
         btrfs_sha256(data, bytes, out);
     else if (type == 1)
         infiltratr_store_le64(out, xxhash64(data, bytes));
