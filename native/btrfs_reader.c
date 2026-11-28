@@ -469,11 +469,9 @@ int btrfs_reader_label(const BtrfsReader *r,char *out,uint32_t capacity,uint32_t
     out[n]=0;*bytes=n;
     return IFS_FS_OK;
 }
-/* A label-only transaction advances the superblock generation and publishes
- * mirrors from the most distant copy back to the primary. Tree roots may
- * legitimately predate the superblock transaction. A crash therefore leaves
- * either the old generation or at least one complete newer mirror, which the
- * mount path selects by generation. */
+/* Publishing the primary last keeps it authoritative among equal-generation
+ * mirrors. A label edit must preserve the generation of the unchanged root
+ * tree: mount checks its block header against this exact superblock field. */
 int btrfs_reader_set_label(BtrfsReader *r,const char *label)
 {
     if(!r || !label)return IFS_FS_INVALID;
@@ -483,7 +481,6 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(r->host.capabilities&IFS_FS_HOST_DURABLE) ||
        !r->host.write_at || !r->host.flush)return IFS_FS_ACCESS;
-    if(r->generation==UINT64_MAX)return IFS_FS_NO_SPACE;
     uint8_t *source=allocate(r,4096u),*raw=allocate(r,4096u);
     if(!source || !raw){release(r,raw);release(r,source);return IFS_FS_NO_MEMORY;}
     const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
@@ -502,14 +499,13 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         uint64_t at=mirrors[reverse-1u];
         if(at>r->host.volume_bytes || 4096u>r->host.volume_bytes-at)continue;
         memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
-        infiltratr_store_le64(raw+72,r->generation+1u);
         memset(raw+299,0,256u);memcpy(raw+299,label,length);
         infiltratr_store_le32(raw,btrfs_crc32c(raw+32,4096u-32u));
         rc=ifs_fs_host_write_bytes_v2(&r->host,at,raw,4096u);
         if(rc!=IFS_FS_OK)goto done;
         if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
     }
-    ++r->generation;memset(r->label,0,sizeof(r->label));memcpy(r->label,label,length);
+    memset(r->label,0,sizeof(r->label));memcpy(r->label,label,length);
     rc=IFS_FS_OK;
 done:
     release(r,raw);release(r,source);return rc;
