@@ -1222,8 +1222,14 @@ typedef struct {uint32_t skip;IfsFsSnapshotV2 *out;} SnapshotSearch;
 static int snapshot_item(BtrfsReader *r,Key key,const uint8_t *p,uint32_t size,void *context)
 {
     (void)r;SnapshotSearch *search=context;
-    if(key.type!=ROOT_ITEM || key.id<256u)return IFS_FS_OK;
+    if(key.type!=ROOT_ITEM || key.id<256u || key.id>UINT64_MAX-255u)
+        return IFS_FS_OK;
+    /* Legacy root items end before generation_v2. A mismatch marks the
+     * UUID/time extension stale after a write by an older implementation. */
+    if(size<239u)return IFS_FS_CORRUPT;
+    if(size==239u)return IFS_FS_OK;
     if(size<351u)return IFS_FS_CORRUPT;
+    if(le64(p+239u)!=le64(p+160u))return IFS_FS_OK;
     uint8_t parent=0u;for(unsigned i=0u;i<16u;++i)parent|=p[263u+i];
     if(!parent || !le32(p+216u))return IFS_FS_OK;
     if(search->skip){--search->skip;return IFS_FS_OK;}
@@ -1237,7 +1243,7 @@ int btrfs_reader_snapshot(BtrfsReader *r,uint32_t index,IfsFsSnapshotV2 *out)
     if(!r || !out)return IFS_FS_INVALID;
     SnapshotSearch search={.skip=index,.out=out};
     int rc=walk(r,r->roots,NULL,NULL,(Key){256u,ROOT_ITEM,0u},
-        (Key){UINT64_MAX,ROOT_ITEM,UINT64_MAX},false,snapshot_item,&search);
+        (Key){UINT64_MAX-255u,ROOT_ITEM,UINT64_MAX},false,snapshot_item,&search);
     return rc==STOP?IFS_FS_OK:rc==IFS_FS_OK?IFS_FS_END:rc;
 }
 void btrfs_reader_close(BtrfsReader *r)
