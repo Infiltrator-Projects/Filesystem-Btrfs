@@ -158,14 +158,23 @@ static int logical_read(BtrfsReader *r, uint64_t at, void *out, uint32_t size,
 
 /* Reject damaged metadata before traversing any key or returning a pointer.
  * The same full verification is required independently for each DUP copy. */
+static bool filesystem_tree_owner(uint64_t owner)
+{
+    return owner == 5 || (owner >= 256 && owner <= UINT64_MAX - 255);
+}
+
 static int node_valid(BtrfsReader *r, Tree t, const Key *first,
                       const Key *limit, const uint8_t *b, uint32_t *count)
 {
     const uint32_t n = le32(b + 96);
     const uint32_t stride = t.level ? NODE_SLOT : LEAF_SLOT;
+    /* Snapshot children keep the owning subvolume of their last CoW. Their
+     * parent pointer still pins the exact address, key range and generation. */
+    const uint64_t owner = le64(b + 88);
+    const bool shared_owner = filesystem_tree_owner(t.owner) && filesystem_tree_owner(owner);
     if (!btrfs_checksum_valid(b, r->node) || memcmp(b + 32, r->fsid, 16) ||
         le64(b + 48) != t.logical || le64(b + 80) != t.generation ||
-        le64(b + 88) != t.owner || b[100] != t.level ||
+        (owner != t.owner && !shared_owner) || b[100] != t.level ||
         n > (r->node - TREE_HEADER) / stride ||
         (!n && (t.level || first)))
         return IFS_FS_CORRUPT;
