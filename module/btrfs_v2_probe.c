@@ -349,9 +349,9 @@ static const IfsFsMetadataOpsV2 metadata_ops={
  * partition-relative, with independent physical and logical extent records.
  * Disk layout follows Btrfs's packed tree structures; the existing CRC32C
  * implementation is shared with the production reader. No external mkfs.
- * Initial profile: 4 KiB sectors, 16 KiB nodes, CRC32C, skinny metadata.
+ * Mixed block groups require tree nodes and sectors of the same size.
  * No RAID, snapshots, quotas, free-space tree or log replay. */
-enum { FMT_NODE=16384u,FMT_SECTOR=4096u,FMT_SYSTEM=1048576u,
+enum { FMT_SECTOR=4096u,FMT_NODE=FMT_SECTOR,FMT_SYSTEM=1048576u,
        FMT_SYSTEM_LEN=4194304u,FMT_MIXED=8388608u,FMT_MIXED_LEN=33554432u };
 #define FMT_RELOC (UINT64_MAX-8u)
 typedef struct {
