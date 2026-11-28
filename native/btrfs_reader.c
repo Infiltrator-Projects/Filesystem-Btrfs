@@ -43,7 +43,7 @@ typedef struct {
 } Mapping;
 struct BtrfsReader {
     IfsFsHostRuntimeV2 host;
-    uint8_t fsid[16], device_uuid[16];
+    uint8_t fsid[16], metadata_uuid[16], device_uuid[16];
     uint8_t label[256];
     uint32_t sector, node;
     unsigned checksum_type;
@@ -190,7 +190,7 @@ static int node_valid(BtrfsReader *r, Tree t, const Key *first,
      * parent pointer still pins the exact address, key range and generation. */
     const uint64_t owner = le64(b + 88);
     const bool shared_owner = filesystem_tree_owner(t.owner) && filesystem_tree_owner(owner);
-    if (!btrfs_digest_matches(r->checksum_type, b, b + 32, r->node - 32) || memcmp(b + 32, r->fsid, 16) ||
+    if (!btrfs_digest_matches(r->checksum_type, b, b + 32, r->node - 32) || memcmp(b + 32, r->metadata_uuid, 16) ||
         le64(b + 48) != t.logical || le64(b + 80) != t.generation ||
         (owner != t.owner && !shared_owner) || b[100] != t.level ||
         n > (r->node - TREE_HEADER) / stride ||
@@ -538,6 +538,23 @@ int btrfs_reader_label(const BtrfsReader *r,char *out,uint32_t capacity,uint32_t
     out[n]=0;*bytes=n;
     return IFS_FS_OK;
 }
+/* A completed metadata-UUID change updates the public FSID while retaining
+ * the previous identity in every tree header and device item. */
+static const uint8_t *metadata_identity(const uint8_t *super)
+{
+    return (le64(super + 188) & (UINT64_C(1) << 10)) ? super + 571 : super + 32;
+}
+static bool mounted_super(const BtrfsReader *r, const uint8_t *super, uint64_t at)
+{
+    return !memcmp(super + 64, "_BHRfS_M", 8) && le64(super + 48) == at &&
+           le16(super + 196) == r->checksum_type && le64(super + 72) == r->generation &&
+           !(le64(super + 56) & ~UINT64_C(1)) &&
+           !memcmp(super + 32, r->fsid, 16) &&
+           !memcmp(metadata_identity(super), r->metadata_uuid, 16) &&
+           !memcmp(super + 267, r->device_uuid, 16) &&
+           !memcmp(super + 283, r->metadata_uuid, 16) &&
+           btrfs_digest_matches(r->checksum_type, super, super + 32, 4096 - 32);
+}
 /* Publishing the primary last keeps it authoritative among equal-generation
  * mirrors. A label edit must preserve the generation of the unchanged root
  * tree: mount checks its block header against this exact superblock field. */
@@ -559,10 +576,7 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);
         if(rc!=IFS_FS_OK)goto done;
-        if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
-           le16(raw+196)==r->checksum_type &&
-           btrfs_digest_matches(r->checksum_type,raw,raw+32,4096u-32u) && !memcmp(raw+32,r->fsid,16u) &&
-           le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
+        if(mounted_super(r, raw, at)){memcpy(source,raw,4096u);found=1u;break;}
     }
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
     for(unsigned reverse=3u;reverse;--reverse) {
@@ -597,10 +611,7 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
     for(unsigned i=0u;i<3u;++i) {
         uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
-        if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
-           le16(raw+196)==r->checksum_type &&
-           btrfs_digest_matches(r->checksum_type,raw,raw+32,4096u-32u) && !memcmp(raw+32,r->fsid,16u) &&
-           le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
+        if(mounted_super(r, raw, at)){memcpy(source,raw,4096u);found=1u;break;}
     }
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
     for(unsigned reverse=3u;reverse;--reverse) {
@@ -1057,16 +1068,17 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     /* Active tree logs need replay. Unsupported identity and layout features
      * cannot be inferred from a plausible CRC or the superblock signature. */
     if (le64(s + 96) || le64(s + 136) != 1 || (le64(s + 56) & ~UINT64_C(1)) ||
-        (le64(s + 188) & ~UINT64_C(0x37f)) || (le64(s + 180) & ~UINT64_C(3))) {
+        (le64(s + 188) & ~UINT64_C(0x77f)) || (le64(s + 180) & ~UINT64_C(3))) {
         rc = IFS_FS_UNSUPPORTED;
         goto done;
     }
     r->implicit_holes = (le64(s + 188) & UINT64_C(0x200)) != 0;
     memcpy(r->fsid, s + 32, 16);
+    memcpy(r->metadata_uuid, metadata_identity(s), 16);
     /* Preserve only the label of the checksum-validated superblock. */
     memcpy(r->label,s+299u,sizeof(r->label));
     memcpy(r->device_uuid, s + 201 + 66, 16);
-    if (memcmp(s + 201 + 82, r->fsid, 16)) {
+    if (memcmp(s + 201 + 82, r->metadata_uuid, 16)) {
         rc = IFS_FS_CORRUPT;
         goto done;
     }
