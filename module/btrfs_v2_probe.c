@@ -370,10 +370,16 @@ static int get_metadata(void *handle,const char *path,IfsFsMetadataV2 *out)
     Mount *m=acquire(handle);
     return m ? finished(m,btrfs_reader_metadata(m->reader,path,out)) : IFS_FS_INVALID;
 }
+static int read_link(void *handle,const char *path,char *out,uint32_t capacity,uint32_t *written)
+{
+    Mount *m=acquire(handle);
+    return m?finished(m,btrfs_reader_readlink(m->reader,path,out,capacity,written)):
+        IFS_FS_INVALID;
+}
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
-             IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE},
-    .get=get_metadata
+             IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK},
+    .get=get_metadata,.readlink=read_link
 };
 #ifndef IFS_BTRFS_FIRMWARE
 /* Single-device mixed-block-group native formatter. All addresses are

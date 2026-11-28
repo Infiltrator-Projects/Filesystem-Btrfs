@@ -614,30 +614,46 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
         return IFS_FS_UNSUPPORTED; /* NODATASUM */
     return checked_data(r, disk + delta + (lo - k.offset), dest, hi - lo);
 }
-int btrfs_reader_read(BtrfsReader *r, const char *path, uint64_t offset, void *out, uint32_t bytes)
+static int read_contents(BtrfsReader *r,const File *f,uint64_t offset,void *out,uint32_t bytes)
 {
-    File f;
-    const char *name;
-    size_t n;
     if (bytes && !out)
         return IFS_FS_INVALID;
-    int rc = resolve(r, path, &f, &name, &n);
-    if (rc != IFS_FS_OK)
-        return rc;
-    if ((f.inode.mode & 0170000u) != 0100000u)
-        return IFS_FS_UNSUPPORTED;
-    if (offset > f.inode.size || bytes > f.inode.size - offset)
+    if (offset > f->inode.size || bytes > f->inode.size - offset)
         return IFS_FS_INVALID;
     if (!bytes)
         return IFS_FS_OK;
     /* Gaps between file extents and explicit/preallocated holes read as zero. */
     memset(out, 0, bytes);
-    FileRead d = {offset, offset + bytes, 0, f.inode.size, f.inode.flags, out};
-    rc = walk(r, f.tree, NULL, NULL, (Key){f.id, EXTENT_DATA, 0},
-              (Key){f.id, EXTENT_DATA, d.end - 1}, false, read_extent, &d);
+    FileRead d = {offset, offset + bytes, 0, f->inode.size, f->inode.flags, out};
+    int rc = walk(r, f->tree, NULL, NULL, (Key){f->id, EXTENT_DATA, 0},
+              (Key){f->id, EXTENT_DATA, d.end - 1}, false, read_extent, &d);
     if (rc == IFS_FS_OK && !r->implicit_holes && d.previous_end < d.end)
         return IFS_FS_CORRUPT;
     return rc;
+}
+int btrfs_reader_read(BtrfsReader *r, const char *path, uint64_t offset, void *out, uint32_t bytes)
+{
+    File f;const char *name;size_t n;
+    int rc=resolve(r,path,&f,&name,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    if((f.inode.mode&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
+    return read_contents(r,&f,offset,out,bytes);
+}
+int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
+                          uint32_t capacity,uint32_t *written)
+{
+    if(!written)return IFS_FS_INVALID;
+    *written=0u;
+    File f;const char *name;size_t n;
+    int rc=resolve(r,path,&f,&name,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    if((f.inode.mode&0170000u)!=0120000u)return IFS_FS_INVALID;
+    if(!f.inode.size || f.inode.size>=capacity || f.inode.size>UINT32_MAX || !out)
+        return IFS_FS_NO_SPACE;
+    rc=read_contents(r,&f,0u,out,(uint32_t)f.inode.size);
+    if(rc!=IFS_FS_OK)return rc;
+    if(memchr(out,0,(size_t)f.inode.size))return IFS_FS_CORRUPT;
+    out[f.inode.size]=0;*written=(uint32_t)f.inode.size;return IFS_FS_OK;
 }
 
 /* A Common V2 extent is a physical single-device byte range, never a
