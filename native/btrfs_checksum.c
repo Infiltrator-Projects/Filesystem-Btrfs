@@ -5,9 +5,8 @@
 #include "btrfs_sha256.h"
 #include "btrfs_blake2.h"
 
-uint32_t btrfs_crc32c(const uint8_t *data, size_t length)
+static uint32_t crc32c_update(uint32_t crc, const uint8_t *data, size_t length)
 {
-    uint32_t crc = UINT32_MAX;
     for (size_t index = 0U; index < length; ++index) {
         crc ^= data[index];
         for (unsigned bit = 0U; bit < 8U; ++bit) {
@@ -15,7 +14,17 @@ uint32_t btrfs_crc32c(const uint8_t *data, size_t length)
             crc = (crc >> 1U) ^ (UINT32_C(0x82f63b78) & mask);
         }
     }
-    return ~crc;
+    return crc;
+}
+
+uint32_t btrfs_crc32c(const uint8_t *data, size_t length)
+{
+    return ~crc32c_update(UINT32_MAX, data, length);
+}
+
+uint32_t btrfs_name_hash(const uint8_t *name, size_t length)
+{
+    return crc32c_update(UINT32_MAX - 1u, name, length);
 }
 
 bool btrfs_checksum_valid(const uint8_t *block, size_t length)

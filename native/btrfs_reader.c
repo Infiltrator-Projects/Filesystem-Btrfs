@@ -366,6 +366,8 @@ static int dir_item(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, vo
         if (!n || n > 255 || data || n > size - 30 || memchr(p + 30, 0, n) ||
             memchr(p + 30, '/', n))
             return IFS_FS_CORRUPT;
+        if (key.type == DIR_ITEM && btrfs_name_hash(p + 30, n) != key.offset)
+            return IFS_FS_CORRUPT;
         if (key.type == DIR_INDEX && size != 30 + n)
             return IFS_FS_CORRUPT;
         bool match =
@@ -666,12 +668,14 @@ typedef struct {
 } XattrSearch;
 static int xattr_item(BtrfsReader *r,Key key,const uint8_t *p,uint32_t size,void *context)
 {
-    (void)r;(void)key;XattrSearch *search=context;
+    (void)r;XattrSearch *search=context;
     while(size) {
         if(size<30u)return IFS_FS_CORRUPT;
         uint32_t data_length=le16(p+25),name_length=le16(p+27);
         if(!name_length || name_length>255u || name_length>size-30u ||
            data_length>size-30u-name_length || memchr(p+30,0,name_length))
+            return IFS_FS_CORRUPT;
+        if (p[29] != 8 || btrfs_name_hash(p + 30, name_length) != key.offset)
             return IFS_FS_CORRUPT;
         if(name_length==search->key_length &&
            !memcmp(p+30,search->key,name_length)) {
@@ -697,7 +701,8 @@ int btrfs_reader_get_xattr(BtrfsReader *r,const char *path,const char *key,
     if (f.subvolume_stub)
         return IFS_FS_NOT_FOUND;
     XattrSearch search={.key=key,.key_length=length,.data=data,.capacity=capacity};
-    rc=range(r,f.tree,f.id,XATTR_ITEM,xattr_item,&search);
+    Key item = {f.id, XATTR_ITEM, btrfs_name_hash((const uint8_t *)key, length)};
+    rc = walk(r, f.tree, NULL, NULL, item, item, false, xattr_item, &search);
     if(rc!=IFS_FS_OK)return rc;
     if(!search.found)return IFS_FS_NOT_FOUND;
     *bytes=search.bytes;return IFS_FS_OK;
@@ -1133,7 +1138,8 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     uint64_t fs_root = 5;
     if (le64(s + 188) & 2) { /* DEFAULT_SUBVOL: follow the recorded root-directory entry. */
         DirectorySearch d = {.match = "default", .length = 7};
-        rc = range(r, r->roots, le64(s + 128), DIR_ITEM, dir_item, &d);
+        Key item = {le64(s + 128), DIR_ITEM, btrfs_name_hash((const uint8_t *)d.match, d.length)};
+        rc = walk(r, r->roots, NULL, NULL, item, item, false, dir_item, &d);
         if (rc != IFS_FS_OK || !d.found || d.location.type != ROOT_ITEM) {
             if (rc == IFS_FS_OK)
                 rc = IFS_FS_CORRUPT;
