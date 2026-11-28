@@ -16,6 +16,7 @@ enum {
     NODE_SLOT = 33,
     KEY_SIZE = 17,
     INODE_ITEM = 1,
+    XATTR_ITEM = 24,
     DIR_ITEM = 84,
     DIR_INDEX = 96,
     EXTENT_DATA = 108,
@@ -529,6 +530,46 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
         .accessed_ns=f.inode.atime,.changed_ns=f.inode.ctime,
         .mode=f.inode.mode,.owner=f.inode.uid,.group=f.inode.gid};
     return IFS_FS_OK;
+}
+typedef struct {
+    const char *key;uint32_t key_length;
+    void *data;uint32_t capacity,bytes,found;
+} XattrSearch;
+static int xattr_item(BtrfsReader *r,Key key,const uint8_t *p,uint32_t size,void *context)
+{
+    (void)r;(void)key;XattrSearch *search=context;
+    while(size) {
+        if(size<30u)return IFS_FS_CORRUPT;
+        uint32_t data_length=le16(p+25),name_length=le16(p+27);
+        if(!name_length || name_length>255u || name_length>size-30u ||
+           data_length>size-30u-name_length || memchr(p+30,0,name_length))
+            return IFS_FS_CORRUPT;
+        if(name_length==search->key_length &&
+           !memcmp(p+30,search->key,name_length)) {
+            if(search->found)return IFS_FS_CORRUPT;
+            if(data_length>search->capacity || (!search->data && data_length))
+                return IFS_FS_NO_SPACE;
+            if(data_length)memcpy(search->data,p+30+name_length,data_length);
+            search->bytes=data_length;search->found=1u;
+        }
+        uint32_t record=30u+name_length+data_length;p+=record;size-=record;
+    }
+    return IFS_FS_OK;
+}
+int btrfs_reader_get_xattr(BtrfsReader *r,const char *path,const char *key,
+                           void *data,uint32_t capacity,uint32_t *bytes)
+{
+    if(!bytes || !key)return IFS_FS_INVALID;
+    *bytes=0u;
+    uint32_t length=0u;while(length<=255u && key[length])++length;
+    if(!length || length>255u)return IFS_FS_INVALID;
+    File f;const char *name;size_t n;int rc=resolve(r,path,&f,&name,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    XattrSearch search={.key=key,.key_length=length,.data=data,.capacity=capacity};
+    rc=range(r,f.tree,f.id,XATTR_ITEM,xattr_item,&search);
+    if(rc!=IFS_FS_OK)return rc;
+    if(!search.found)return IFS_FS_NOT_FOUND;
+    *bytes=search.bytes;return IFS_FS_OK;
 }
 int btrfs_reader_stat(BtrfsReader *r, const char *path, IfsFsEntryV2 *out)
 {
