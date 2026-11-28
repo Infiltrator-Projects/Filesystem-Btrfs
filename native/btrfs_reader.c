@@ -46,6 +46,7 @@ struct BtrfsReader {
     uint8_t fsid[16], device_uuid[16];
     uint8_t label[256];
     uint32_t sector, node;
+    unsigned checksum_type;
     uint64_t device, device_bytes, generation, root_inode,total,used;
     Tree roots, files, checksums;
     Mapping *map;
@@ -153,7 +154,7 @@ static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
     return IFS_FS_CORRUPT;
 }
 static int read_verified_sector(BtrfsReader *r, uint64_t at, uint8_t *out,
-                                uint32_t checksum)
+                                const uint8_t *checksum)
 {
     int failure = IFS_FS_CORRUPT;
     for (unsigned replica = 0; replica < 2; ++replica) {
@@ -161,7 +162,7 @@ static int read_verified_sector(BtrfsReader *r, uint64_t at, uint8_t *out,
         if (rc == IFS_FS_NOT_FOUND)
             break;
         if (rc == IFS_FS_OK) {
-            if (btrfs_crc32c(out, r->sector) == checksum)
+            if (btrfs_digest_matches(r->checksum_type, checksum, out, r->sector))
                 return IFS_FS_OK;
             failure = IFS_FS_CORRUPT;
         } else if (rc == IFS_FS_IO_ERROR) {
@@ -189,7 +190,7 @@ static int node_valid(BtrfsReader *r, Tree t, const Key *first,
      * parent pointer still pins the exact address, key range and generation. */
     const uint64_t owner = le64(b + 88);
     const bool shared_owner = filesystem_tree_owner(t.owner) && filesystem_tree_owner(owner);
-    if (!btrfs_checksum_valid(b, r->node) || memcmp(b + 32, r->fsid, 16) ||
+    if (!btrfs_digest_matches(r->checksum_type, b, b + 32, r->node - 32) || memcmp(b + 32, r->fsid, 16) ||
         le64(b + 48) != t.logical || le64(b + 80) != t.generation ||
         (owner != t.owner && !shared_owner) || b[100] != t.level ||
         n > (r->node - TREE_HEADER) / stride ||
@@ -559,7 +560,8 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);
         if(rc!=IFS_FS_OK)goto done;
         if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
-           btrfs_checksum_valid(raw,4096u) && !memcmp(raw+32,r->fsid,16u) &&
+           le16(raw+196)==r->checksum_type &&
+           btrfs_digest_matches(r->checksum_type,raw,raw+32,4096u-32u) && !memcmp(raw+32,r->fsid,16u) &&
            le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
     }
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
@@ -568,7 +570,7 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
         memset(raw+299,0,256u);memcpy(raw+299,label,length);
-        infiltratr_store_le32(raw,btrfs_crc32c(raw+32,4096u-32u));
+        btrfs_seal_super(r->checksum_type,raw);
         rc=ifs_fs_host_write_bytes_v2(&r->host,at,raw,4096u);
         if(rc!=IFS_FS_OK)goto done;
         if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
@@ -596,7 +598,8 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
         uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
         if(!memcmp(raw+64,"_BHRfS_M",8u) && le64(raw+48)==at &&
-           btrfs_checksum_valid(raw,4096u) && !memcmp(raw+32,r->fsid,16u) &&
+           le16(raw+196)==r->checksum_type &&
+           btrfs_digest_matches(r->checksum_type,raw,raw+32,4096u-32u) && !memcmp(raw+32,r->fsid,16u) &&
            le64(raw+72)==r->generation){memcpy(source,raw,4096u);found=1u;break;}
     }
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
@@ -604,7 +607,7 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
         uint64_t at=mirrors[reverse-1u];
         if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
         memcpy(expected,source,4096u);infiltratr_store_le64(expected+48,at);
-        infiltratr_store_le32(expected,btrfs_crc32c(expected+32,4096u-32u));
+        btrfs_seal_super(r->checksum_type,expected);
         rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
         if(!memcmp(raw,expected,4096u))continue;
         rc=ifs_fs_host_write_bytes_v2(&r->host,at,expected,4096u);
@@ -715,16 +718,17 @@ typedef struct {
 static int checked_sectors(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
 {
     DataRead *d = ctx;
-    if (!size || size % 4 || k.offset % r->sector)
+    unsigned width = btrfs_digest_size(r->checksum_type);
+    if (!width || !size || size % width || k.offset % r->sector)
         return IFS_FS_CORRUPT;
-    uint64_t span = (uint64_t)(size / 4) * r->sector;
+    uint64_t span = (uint64_t)(size / width) * r->sector;
     if (span > UINT64_MAX - k.offset || d->at < k.offset || d->at - k.offset >= span)
         return IFS_FS_CORRUPT;
     while (d->at < d->end && d->at - k.offset < span) {
         uint64_t skip = d->at % r->sector, base = d->at - skip;
         if (r->host.cancelled && r->host.cancelled(r->host.context))
             return IFS_FS_BUSY;
-        uint32_t checksum = le32(p + 4 * ((base - k.offset) / r->sector));
+        const uint8_t *checksum = p + width * ((base - k.offset) / r->sector);
         int rc = read_verified_sector(r, base, d->sector, checksum);
         if (rc != IFS_FS_OK)
             return rc;
@@ -1019,7 +1023,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
         if(rc!=IFS_FS_OK){if(first_io==IFS_FS_OK)first_io=rc;continue;}
         if(memcmp(candidate+64,"_BHRfS_M",8u))continue;
         saw_magic=1;
-        if(le16(candidate+196) || !btrfs_checksum_valid(candidate,4096u) ||
+        if(!btrfs_digest_matches(le16(candidate+196),candidate,candidate+32,4096u-32u) ||
            le64(candidate+48)!=where || candidate[198]>=8u ||
            candidate[199]>=8u || candidate[200]>=8u)continue;
         /* The supplied partition can have unused space after this member.
@@ -1040,6 +1044,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     r->sector = le32(s + 144);
     r->node = le32(s + 148);
     r->device = le64(s + 201);
+    r->checksum_type = le16(s + 196);
     r->device_bytes = le64(s + 209);
     r->generation = le64(s + 72);
     r->total=le64(s+112);r->used=le64(s+120);

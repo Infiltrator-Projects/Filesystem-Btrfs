@@ -7,6 +7,10 @@
 typedef struct BtrfsReader BtrfsReader;
 uint32_t btrfs_crc32c(const uint8_t *data, size_t bytes);
 bool btrfs_checksum_valid(const uint8_t *block, size_t length);
+unsigned btrfs_digest_size(unsigned type);
+bool btrfs_digest_matches(unsigned type, const uint8_t *expected,
+                          const uint8_t *data, size_t bytes);
+void btrfs_seal_super(unsigned type, uint8_t *block);
 int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out);
 void btrfs_reader_close(BtrfsReader *reader);
 int btrfs_reader_info(const BtrfsReader *,IfsFsVolumeInfoV2 *);
