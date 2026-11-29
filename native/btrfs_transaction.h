@@ -447,7 +447,7 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
 }
 
 /* Free a complete, privately owned data allocation. A reflected or sliced
- * extent needs reference-count changes for every surviving file reference. */
+ * extent can keep its data and checksums while another inode references it. */
 static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t inode,const uint8_t *extent)
 {
     BtrfsReader *r=tx->r;
@@ -462,9 +462,36 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t inode,const uin
     uint8_t *allocs=tx->leaf[TX_EXTENT],*csums=tx->leaf[TX_CSUM];
     uint8_t *ref=tx_find(allocs,key,&size);
     if(!ref)return IFS_FS_CORRUPT;
-    if(size!=53 || le64(ref)!=1 || le64(ref+16)!=1 || ref[24]!=178 ||
-       le64(ref+25)!=5 || le64(ref+33)!=inode || le64(ref+41) || le32(ref+49)!=1)
+    if(size<53 || (size-24)%29 || le64(ref+16)!=1 || !le64(ref))
         return IFS_FS_UNSUPPORTED;
+    uint64_t inline_refs=0;
+    uint32_t match=0;
+    for(uint32_t pos=24;pos<size;pos+=29) {
+        if(ref[pos]!=178 || !le32(ref+pos+25))return IFS_FS_UNSUPPORTED;
+        inline_refs+=le32(ref+pos+25);
+        if(le64(ref+pos+1)==5 && le64(ref+pos+9)==inode && !le64(ref+pos+17)) {
+            if(match)return IFS_FS_CORRUPT;
+            match=pos;
+        }
+    }
+    if(!match || inline_refs!=le64(ref))return IFS_FS_UNSUPPORTED;
+    if(inline_refs>1) {
+        if(le32(ref+match+25)>1) {
+            infiltratr_store_le32(ref+match+25,le32(ref+match+25)-1);
+            infiltratr_store_le64(ref,inline_refs-1);
+            return IFS_FS_OK;
+        }
+        uint8_t *remaining=allocate(r,size-29);
+        if(!remaining)return IFS_FS_NO_MEMORY;
+        memcpy(remaining,ref,match);
+        memcpy(remaining+match,ref+match+29,size-match-29);
+        infiltratr_store_le64(remaining,inline_refs-1);
+        btrfs_leaf_remove(allocs,btrfs_slot_index(allocs,key.id,key.type,key.offset));
+        int rc=tx_insert(tx,TX_EXTENT,key,size-29,&ref);
+        if(rc==IFS_FS_OK)memcpy(ref,remaining,size-29);
+        release(r,remaining);
+        return rc;
+    }
     unsigned width=btrfs_digest_size(r->checksum_type);
     Key ckey={UINT64_MAX-9,EXTENT_CSUM,at};
     if(!tx_find(csums,ckey,&size) || size/width!=bytes/r->sector || size%width)
