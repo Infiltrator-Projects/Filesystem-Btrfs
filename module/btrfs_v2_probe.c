@@ -46,6 +46,11 @@ typedef struct {
     BtrfsReader *reader;
     IfsFsHostRuntimeV2 host;
     struct OpenHandle *handles;
+#ifndef IFS_BTRFS_FIRMWARE
+    BtrfsPlan *plan;
+    uintptr_t plan_token;
+    bool plan_busy,plan_retired;
+#endif
 } Mount;
 typedef struct OpenHandle {
     uintptr_t token;
@@ -138,8 +143,15 @@ static int unmount_volume(void *handle)
         return rc;
     }
     BtrfsReader *reader = m->reader;
+#ifndef IFS_BTRFS_FIRMWARE
+    BtrfsPlan *plan=m->plan;
+    IfsFsHostRuntimeV2 host=m->host;
+#endif
     *m = (Mount){0};
     unlock_mounts();
+#ifndef IFS_BTRFS_FIRMWARE
+    if(plan)host.release(host.context,plan);
+#endif
     btrfs_reader_close(reader);
     return IFS_FS_OK;
 }
@@ -803,10 +815,73 @@ static int map_file(void *handle,const char *path,uint64_t first,
     return m?finished(m,btrfs_reader_map(m->reader,path,first,out,capacity,written)):
              IFS_FS_INVALID;
 }
+static int plan_file(void *volume,const char *path,uint32_t policy,void **out)
+{
+    if(!out)return IFS_FS_INVALID;
+    *out=NULL;
+    Mount *m=acquire(volume);
+    if(!m)return IFS_FS_INVALID;
+    BtrfsPlan *plan=NULL;
+    int rc=btrfs_reader_plan(m->reader,path,policy,&plan);
+    if(rc==IFS_FS_OK) {
+        lock_mounts();
+        if(m->plan || next_handle_token==UINTPTR_MAX)rc=IFS_FS_BUSY;
+        else {
+            m->plan_token=++next_handle_token;
+            m->plan=plan;plan=NULL;*out=(void *)m->plan_token;
+        }
+        unlock_mounts();
+        if(plan)m->host.release(m->host.context,plan);
+    }
+    return finished(m,rc);
+}
+static BtrfsPlan *pin_plan(Mount *m,void *token)
+{
+    lock_mounts();
+    BtrfsPlan *plan=m->plan;
+    if(!plan || m->plan_token!=(uintptr_t)token || m->plan_busy || m->plan_retired)plan=NULL;
+    else m->plan_busy=true;
+    unlock_mounts();return plan;
+}
+static void unpin_plan(Mount *m)
+{
+    lock_mounts();
+    m->plan_busy=false;
+    BtrfsPlan *released=NULL;
+    if(m->plan_retired) {
+        released=m->plan;m->plan=NULL;m->plan_retired=false;m->plan_token=0;
+    }
+    unlock_mounts();
+    if(released)m->host.release(m->host.context,released);
+}
+static void release_plan(void *volume,void *token)
+{
+    lock_mounts();
+    Mount *m=find_mount(volume);
+    BtrfsPlan *released=NULL;
+    IfsFsHostRuntimeV2 host;
+    if(m && m->plan && m->plan_token==(uintptr_t)token) {
+        if(m->plan_busy)m->plan_retired=true;
+        else {host=m->host;released=m->plan;m->plan=NULL;m->plan_token=0;}
+    }
+    unlock_mounts();
+    if(released)host.release(host.context,released);
+}
+static int execute_plan(void *,void *,uint64_t *);
+static int verify_plan(void *volume,void *token)
+{
+    Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
+    BtrfsPlan *plan=pin_plan(m,token);
+    int rc=plan?btrfs_reader_verify_plan(m->reader,plan):IFS_FS_INVALID;
+    if(plan)unpin_plan(m);
+    return finished(m,rc);
+}
 static const IfsFsDefragOpsV2 defrag_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(defrag_ops),IFS_FS_GROUP_DEFRAG,0u,
-             IFS_FS_DEFRAG_MAP},
-    .map=map_file
+             IFS_FS_DEFRAG_MAP|IFS_FS_DEFRAG_PLAN|IFS_FS_DEFRAG_EXECUTE|
+             IFS_FS_DEFRAG_VERIFY|IFS_FS_DEFRAG_RECOVER},
+    .map=map_file,.plan=plan_file,.execute=execute_plan,.verify=verify_plan,
+    .recover=repair_volume,.release_plan=release_plan
 };
 #endif
 #ifndef IFS_BTRFS_FIRMWARE
@@ -942,6 +1017,17 @@ static int pwrite_file(void *volume,void *file,uint64_t offset,const void *data,
 static int resize_file(void *volume,void *file,uint64_t size)
 {
     return change_open_data(volume,file,size,NULL,0,true);
+}
+static int execute_plan(void *volume,void *token,uint64_t *moved)
+{
+    if(!moved)return IFS_FS_INVALID;
+    *moved=0;
+    int rc;Mount *m=begin_tree_change(volume,&rc);
+    if(!m)return rc;
+    BtrfsPlan *plan=pin_plan(m,token);
+    rc=plan?btrfs_reader_execute(m->reader,plan,moved):IFS_FS_INVALID;
+    if(plan)unpin_plan(m);
+    return finish_tree_change(m,rc);
 }
 static int create_entry(void *volume,const char *path,uint32_t type)
 {

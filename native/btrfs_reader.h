@@ -5,6 +5,10 @@
 #include <stdbool.h>
 
 typedef struct BtrfsReader BtrfsReader;
+typedef struct BtrfsPlan BtrfsPlan;
+int btrfs_reader_plan(BtrfsReader *,const char *,uint32_t,BtrfsPlan **);
+int btrfs_reader_execute(BtrfsReader *,BtrfsPlan *,uint64_t *);
+int btrfs_reader_verify_plan(BtrfsReader *,const BtrfsPlan *);
 uint32_t btrfs_crc32c(const uint8_t *data, size_t bytes);
 bool btrfs_checksum_valid(const uint8_t *block, size_t length);
 uint32_t btrfs_name_hash(const uint8_t *name, size_t length);
