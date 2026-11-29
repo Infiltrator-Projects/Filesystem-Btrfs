@@ -379,6 +379,37 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
     return IFS_FS_OK;
 }
 
+/* Free a complete, privately owned data allocation. A reflected or sliced
+ * extent needs reference-count changes for every surviving file reference. */
+static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t inode,const uint8_t *extent)
+{
+    BtrfsReader *r=tx->r;
+    uint64_t at=le64(extent+21),bytes=le64(extent+29);
+    if(!bytes || at%r->sector || bytes%r->sector || le64(extent+37) ||
+       le64(extent+45)!=bytes || le64(extent+8)!=bytes || extent[16] || extent[17] ||
+       le16(extent+18) || extent[20]!=1)return IFS_FS_UNSUPPORTED;
+    if(at<tx->chunk->logical || at-tx->chunk->logical>=tx->chunk->length ||
+       bytes>tx->chunk->length-(at-tx->chunk->logical))return IFS_FS_UNSUPPORTED;
+    uint32_t size;
+    Key key={at,168,bytes};
+    uint8_t *allocs=tx->leaf[TX_EXTENT],*csums=tx->leaf[TX_CSUM];
+    uint8_t *ref=tx_find(allocs,key,&size);
+    if(!ref)return IFS_FS_CORRUPT;
+    if(size!=53 || le64(ref)!=1 || le64(ref+16)!=1 || ref[24]!=178 ||
+       le64(ref+25)!=5 || le64(ref+33)!=inode || le64(ref+41) || le32(ref+49)!=1)
+        return IFS_FS_UNSUPPORTED;
+    unsigned width=btrfs_digest_size(r->checksum_type);
+    Key ckey={UINT64_MAX-9,EXTENT_CSUM,at};
+    if(!tx_find(csums,ckey,&size) || size/width!=bytes/r->sector || size%width)
+        return IFS_FS_UNSUPPORTED;
+    btrfs_leaf_remove(csums,btrfs_slot_index(csums,ckey.id,ckey.type,ckey.offset));
+    btrfs_leaf_remove(allocs,btrfs_slot_index(allocs,key.id,key.type,key.offset));
+    uint8_t *group=tx_find(allocs,(Key){tx->chunk->logical,192,tx->chunk->length},&size);
+    if(!group || size!=24 || bytes>le64(group) || bytes>tx->used)return IFS_FS_CORRUPT;
+    infiltratr_store_le64(group,le64(group)-bytes);tx->used-=bytes;
+    return IFS_FS_OK;
+}
+
 int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
                              const void *source,uint32_t bytes,bool truncate)
 {
@@ -407,25 +438,30 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
         if(allocated>UINT32_MAX)return IFS_FS_UNSUPPORTED;
     }
     BtrfsTransaction tx={0};
-    rc=tx_open(&tx,r,(uint32_t)allocated,allocated!=0);
+    rc=tx_open(&tx,r,(uint32_t)allocated,true);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE];
     Key key={file.id,EXTENT_DATA,0};
     uint32_t index=btrfs_slot_index(leaf,key.id,key.type,key.offset), count=le32(leaf+96);
-    bool inline_data=false;
+    bool has_extent=false;
+    uint8_t *regular=NULL;
     if(index<count) {
         uint8_t *slot=leaf+101+25*index;
         Key actual=disk_key(slot);
         if(actual.id==file.id && actual.type==EXTENT_DATA) {
             uint32_t length=le32(slot+21);
             uint8_t *extent=leaf+101+le32(slot+17);
-            if(actual.offset || length<21 || extent[20]!=0) { rc=IFS_FS_UNSUPPORTED;goto done; }
-            if(le64(extent+8)!=file.inode.size) { rc=IFS_FS_CORRUPT;goto done; }
+            if(actual.offset || length<21) { rc=IFS_FS_UNSUPPORTED;goto done; }
+            if(extent[20]==0) {
+                if(le64(extent+8)!=file.inode.size){rc=IFS_FS_CORRUPT;goto done;}
+            } else if(extent[20]==1 && length==53) {
+                regular=extent;
+            } else { rc=IFS_FS_UNSUPPORTED;goto done; }
             if(index+1<count) {
                 Key next=disk_key(slot+25);
                 if(next.id==file.id && next.type==EXTENT_DATA){rc=IFS_FS_UNSUPPORTED;goto done;}
             }
-            inline_data=true;
+            has_extent=true;
         }
     }
     size_t buffer_bytes=allocated?(size_t)allocated:(size_t)size;
@@ -437,7 +473,8 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
         if(keep)rc=read_contents(r,&file,0,plain,keep);
         if(rc==IFS_FS_OK && !truncate)memcpy(plain+offset,source,bytes);
     }
-    if(rc==IFS_FS_OK && inline_data)btrfs_leaf_remove(leaf,index);
+    if(rc==IFS_FS_OK && regular)rc=tx_drop_file_allocation(&tx,file.id,regular);
+    if(rc==IFS_FS_OK && has_extent)btrfs_leaf_remove(leaf,index);
     if(rc==IFS_FS_OK && allocated) {
         tx.data=plain;plain=NULL;
         rc=tx_add_file_allocation(&tx,file.id);
