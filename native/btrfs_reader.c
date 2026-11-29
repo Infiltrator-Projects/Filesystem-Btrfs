@@ -136,8 +136,8 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
  * Validate a candidate's checksum, identity, keys, and complete slot table
  * before accepting it; only then can the alternate physical replica be used.
  * Never fall back to an unrelated chunk or an unchecked metadata copy. */
-static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
-                             uint32_t size, uint64_t kind, unsigned copy)
+static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t kind,
+                         unsigned copy, uint64_t *physical)
 {
     for (size_t i = 0; i < r->mappings; ++i) {
         const Mapping *m = &r->map[i];
@@ -148,10 +148,17 @@ static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
             return IFS_FS_CORRUPT;
         if (copy >= m->stripes)
             return IFS_FS_NOT_FOUND;
-        return ifs_fs_host_read_bytes_v2(
-            &r->host, m->physical[copy] + delta, out, size);
+        *physical = m->physical[copy] + delta;
+        return IFS_FS_OK;
     }
     return IFS_FS_CORRUPT;
+}
+static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
+                             uint32_t size, uint64_t kind, unsigned copy)
+{
+    uint64_t physical;
+    int rc = physical_copy(r, at, size, kind, copy, &physical);
+    return rc == IFS_FS_OK ? ifs_fs_host_read_bytes_v2(&r->host, physical, out, size) : rc;
 }
 static int read_verified_sector(BtrfsReader *r, uint64_t at, uint8_t *out,
                                 const uint8_t *checksum)
@@ -654,7 +661,8 @@ done:
 typedef struct {
     uint8_t *buffer;
     uint64_t errors;
-    uint8_t *digests;
+    uint8_t *digests, *verified;
+    uint64_t repairs;
     uint64_t first, end;
 } Scrub;
 
@@ -665,27 +673,59 @@ static int scrub_copies(BtrfsReader *r, Scrub *s, uint64_t at, bool metadata,
                         uint64_t generation, unsigned level, const uint8_t *digest)
 {
     uint32_t length = metadata ? r->node : r->sector;
+    uint64_t failed_at = 0;
+    unsigned failed = 0;
+    bool have_source = false;
     for (unsigned copy = 0; copy < 2; ++copy) {
         if (r->host.cancelled && r->host.cancelled(r->host.context))
             return IFS_FS_BUSY;
-        int rc = logical_read_copy(r, at, s->buffer, length, metadata ? 6 : 1, copy);
+        uint64_t physical;
+        int rc = physical_copy(r, at, length, metadata ? 6 : 1, copy, &physical);
         if (rc == IFS_FS_NOT_FOUND && copy)
             break;
-        if (rc == IFS_FS_IO_ERROR) {
-            ++s->errors;
-            continue;
-        }
         if (rc != IFS_FS_OK)
             return rc;
-        if (metadata) {
+        rc = ifs_fs_host_read_bytes_v2(&r->host, physical, s->buffer, length);
+        if (rc == IFS_FS_OK && metadata) {
             uint32_t items;
             Tree tree = {at, generation, le64(s->buffer + 88), (uint8_t)level};
-            if (node_valid(r, tree, NULL, NULL, s->buffer, &items) != IFS_FS_OK)
-                ++s->errors;
-        } else if (digest && !btrfs_digest_matches(r->checksum_type, digest, s->buffer, length)) {
-            ++s->errors;
+            rc = node_valid(r, tree, NULL, NULL, s->buffer, &items);
+        } else if (rc == IFS_FS_OK && digest &&
+                   !btrfs_digest_matches(r->checksum_type, digest, s->buffer, length)) {
+            rc = IFS_FS_CORRUPT;
+        }
+        if (rc == IFS_FS_CORRUPT || rc == IFS_FS_IO_ERROR) {
+            failed_at = physical;
+            ++failed;
+        } else if (rc != IFS_FS_OK) {
+            return rc;
+        } else if (s->verified && (metadata || digest)) {
+            memcpy(s->verified, s->buffer, length);
+            have_source = true;
         }
     }
+    s->errors += failed;
+    if (!s->verified || !failed || !have_source)
+        return IFS_FS_OK;
+    /* Repair the failed stripe only. Its sibling must have passed the
+     * committed checksum, including tree identity for metadata blocks. */
+    const uint64_t mirrors[] = {65536, UINT64_C(64)<<20, UINT64_C(256)<<30};
+    if (failed_at < (UINT64_C(1)<<20))
+        return IFS_FS_CORRUPT;
+    for (unsigned i=0; i<3; ++i)
+        if (failed_at < mirrors[i]+65536 && mirrors[i] < failed_at+length)
+            return IFS_FS_CORRUPT;
+    int rc = ifs_fs_host_write_bytes_v2(&r->host, failed_at, s->verified, length);
+    if (rc != IFS_FS_OK)
+        return rc;
+    if (r->host.flush(r->host.context))
+        return IFS_FS_IO_ERROR;
+    rc = ifs_fs_host_read_bytes_v2(&r->host, failed_at, s->buffer, length);
+    if (rc != IFS_FS_OK)
+        return rc;
+    if (memcmp(s->buffer, s->verified, length))
+        return IFS_FS_IO_ERROR;
+    ++s->repairs;
     return IFS_FS_OK;
 }
 
@@ -748,29 +788,35 @@ static int scrub_allocation(BtrfsReader *r, Key k, const uint8_t *p, uint32_t si
     return IFS_FS_OK;
 }
 
-int btrfs_reader_scrub(BtrfsReader *r, uint64_t *errors)
+static int scan_allocations(BtrfsReader *r, bool repair, uint64_t *count)
 {
-    if (!r || !errors)
-        return IFS_FS_INVALID;
-    int rc = btrfs_reader_check_superblocks(r, errors);
-    if (rc != IFS_FS_OK)
-        return rc;
+    int rc;
     Root allocations;
     rc = lookup_root(r, 2, &allocations);
     if (rc != IFS_FS_OK)
         return rc;
-    Scrub scrub = {.buffer = allocate(r, 2u * r->node), .errors = *errors};
+    Scrub scrub = {.buffer = allocate(r, (repair ? 3u : 2u) * r->node)};
     if (!scrub.buffer)
         return IFS_FS_NO_MEMORY;
     scrub.digests = scrub.buffer + r->node;
+    if (repair) scrub.verified = scrub.digests + r->node;
     rc = walk(r, allocations.tree, NULL, NULL, (Key){0},
               (Key){UINT64_MAX, UINT8_MAX, UINT64_MAX}, false, scrub_allocation, &scrub);
-    *errors = scrub.errors;
+    *count += repair ? scrub.repairs : scrub.errors;
+    if (rc == IFS_FS_OK && repair && scrub.repairs != scrub.errors)
+        rc = IFS_FS_CORRUPT;
     release(r, scrub.buffer);
     return rc;
 }
 
-int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
+int btrfs_reader_scrub(BtrfsReader *r, uint64_t *errors)
+{
+    if (!r || !errors) return IFS_FS_INVALID;
+    int rc = btrfs_reader_check_superblocks(r, errors);
+    return rc == IFS_FS_OK ? scan_allocations(r, false, errors) : rc;
+}
+static int verify_device_allocations(BtrfsReader *r);
+int btrfs_reader_repair(BtrfsReader *r,uint64_t *repairs)
 {
     if(!r || !repairs)return IFS_FS_INVALID;
     *repairs=0u;
@@ -804,7 +850,9 @@ int btrfs_reader_repair_superblocks(BtrfsReader *r,uint64_t *repairs)
     }
     rc=IFS_FS_OK;
 done:
-    release(r,expected);release(r,raw);release(r,source);return rc;
+    release(r,expected);release(r,raw);release(r,source);
+    if (rc == IFS_FS_OK) rc = verify_device_allocations(r);
+    return rc == IFS_FS_OK ? scan_allocations(r, true, repairs) : rc;
 }
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
 {

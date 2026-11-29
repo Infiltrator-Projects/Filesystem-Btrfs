@@ -688,7 +688,7 @@ static int repair_volume(void *handle,uint32_t flags,uint64_t *repairs)
 {
     if(!repairs || flags)return IFS_FS_INVALID;
     *repairs=0u;int rc;Mount *m=begin_mutation(handle,&rc);if(!m)return rc;
-    rc=btrfs_reader_repair_superblocks(m->reader,repairs);
+    rc=btrfs_reader_repair(m->reader,repairs);
     return finish_mutation(m,rc);
 }
 static const IfsFsVolumeOpsV2 volume_ops = {
