@@ -50,7 +50,7 @@ struct BtrfsReader {
     uint32_t sector, node;
     unsigned checksum_type;
     uint64_t device, device_bytes, device_allocated, generation, root_inode,total,used;
-    Tree roots, files, checksums, block_groups;
+    Tree roots, files, checksums, block_groups, free_space;
     Mapping *map;
     size_t mappings, capacity;
     bool implicit_holes;
@@ -1337,6 +1337,65 @@ static int allocation_record(BtrfsReader *r, Key k, const uint8_t *v, uint32_t s
     return p->cursor == p->limit ? STOP : rc;
 }
 
+typedef struct {
+    const Mapping *chunk;
+    uint64_t cursor, end, previous;
+    bool info, bitmap;
+} FreeSpaceRange;
+
+static int confirm_free_item(BtrfsReader *r, Key k, const uint8_t *data,
+                             uint32_t size, void *context)
+{
+    FreeSpaceRange *range = context;
+    if (k.type == 198) {
+        if (range->info || k.id != range->chunk->logical ||
+            k.offset != range->chunk->length || size != 8 || (le32(data+4) & ~1u))
+            return IFS_FS_CORRUPT;
+        range->info = true;
+        range->bitmap = (le32(data+4) & 1u) != 0;
+        return IFS_FS_OK;
+    }
+    if (!range->info || k.type != (range->bitmap ? 200u : 199u) ||
+        !k.offset || k.id % r->sector || k.offset % r->sector ||
+        k.id < range->previous || k.offset > range->chunk->length-(k.id-range->chunk->logical))
+        return IFS_FS_CORRUPT;
+    uint64_t sectors = k.offset / r->sector;
+    if (range->bitmap ? size != (sectors+7)/8 : size != 0)
+        return IFS_FS_CORRUPT;
+    range->previous = k.id + k.offset;
+    if (range->cursor >= range->previous)
+        return IFS_FS_OK;
+    if (k.id > range->cursor)
+        return IFS_FS_CORRUPT;
+    uint64_t end = range->previous < range->end ? range->previous : range->end;
+    if (range->bitmap) {
+        uint64_t first = (range->cursor-k.id)/r->sector;
+        uint64_t last = (end-1-k.id)/r->sector;
+        for (uint64_t bit=first; bit<=last; ++bit)
+            if (!(data[bit/8] & (1u << (bit%8))))
+                return IFS_FS_CORRUPT;
+    }
+    range->cursor = end;
+    return end == range->end ? STOP : IFS_FS_OK;
+}
+
+static int confirm_free_ranges(BtrfsReader *r, const AllocationPage *page)
+{
+    for (unsigned i=0; i<page->count; ++i) {
+        const IfsFsAllocationRangeV2 *span = &page->out[i];
+        if (span->state != IFS_FS_SPACE_FREE)
+            continue;
+        uint64_t start = page->chunk->logical + (span->physical_offset-page->base);
+        FreeSpaceRange range = {.chunk=page->chunk, .cursor=start, .end=start+span->length,
+                                .previous=page->chunk->logical};
+        Key low={page->chunk->logical,0,0}, high={range.end-1,UINT8_MAX,UINT64_MAX};
+        int rc=walk(r,r->free_space,NULL,NULL,low,high,false,confirm_free_item,&range);
+        if (rc!=STOP)
+            return rc==IFS_FS_OK ? IFS_FS_CORRUPT : rc;
+    }
+    return IFS_FS_OK;
+}
+
 static void reservation_window(uint64_t first, uint64_t begin, uint64_t end,
                                uint64_t *limit, bool *reserved)
 {
@@ -1488,6 +1547,10 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
     }
     if (rc!=IFS_FS_OK && rc!=STOP)
         return rc;
+    if (page.chunk && r->free_space.logical) {
+        rc=confirm_free_ranges(r,&page);
+        if(rc!=IFS_FS_OK)return rc;
+    }
     *written=page.count;
     return IFS_FS_OK;
 }
@@ -1642,6 +1705,13 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     if (rc != IFS_FS_OK)
         goto done;
     r->checksums = root.tree;
+    if (le64(s + 180) & 2u) {
+        if (!(le64(s + 180) & 1u)) { rc = IFS_FS_CORRUPT; goto done; }
+        rc = lookup_root(r, 10, &root);
+        if (rc != IFS_FS_OK)
+            goto done;
+        r->free_space = root.tree;
+    }
     if (le64(s + 180) & 8u) {
         if (!(le64(s + 180) & 1u) || !r->implicit_holes) {
             rc = IFS_FS_CORRUPT;
