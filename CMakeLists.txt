@@ -146,8 +146,9 @@ if(BUILD_TESTING)
   # providers. The real-image Common V2 tests above remain mandatory.
   add_executable(btrfs-duplicate-directory-test
     tests/test_btrfs_duplicate_directory.c
-    native/btrfs_checksum.c)
+    native/btrfs_checksum.c native/btrfs_zstd.c)
   target_include_directories(btrfs-duplicate-directory-test PRIVATE
+    "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
     "${CMAKE_CURRENT_SOURCE_DIR}/native"
     "${infiltratr_common_SOURCE_DIR}/include")
   target_compile_options(btrfs-duplicate-directory-test PRIVATE
