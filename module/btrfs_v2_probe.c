@@ -755,19 +755,40 @@ static const IfsFsDefragOpsV2 defrag_ops={
 };
 #endif
 #ifndef IFS_BTRFS_FIRMWARE
-static int create_entry(void *volume,const char *path,uint32_t type)
+static Mount *begin_tree_change(void *volume,int *rc)
 {
-    if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))
-        return IFS_FS_BUSY;
-    int rc;
-    Mount *m=begin_mutation(volume,&rc);
+    if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire)) {
+        *rc=IFS_FS_BUSY;return NULL;
+    }
+    Mount *m=begin_mutation(volume,rc);
     if(m) {
         lock_mounts();bool open=m->handles!=NULL;unlock_mounts();
-        rc=open ? IFS_FS_BUSY : btrfs_reader_create(m->reader,path,type);
-        rc=finish_mutation(m,rc);
+        if(!open)return m;
+        *rc=finish_mutation(m,IFS_FS_BUSY);
     }
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
+    return NULL;
+}
+static int finish_tree_change(Mount *m,int rc)
+{
+    finish_mutation(m,rc);
+    atomic_flag_clear_explicit(&format_gate,memory_order_release);
     return rc;
+}
+static int create_entry(void *volume,const char *path,uint32_t type)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_create(m->reader,path,type)) : rc;
+}
+static int write_file(void *volume,const char *path,uint64_t offset,const void *data,uint32_t bytes)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_change_data(m->reader,path,offset,data,bytes,false)) : rc;
+}
+static int truncate_file(void *volume,const char *path,uint64_t size)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_change_data(m->reader,path,size,NULL,0,true)) : rc;
 }
 #endif
 static const IfsFsCoreOpsV2 core = {
@@ -775,7 +796,7 @@ static const IfsFsCoreOpsV2 core = {
                IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT | IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
                    IFS_FS_CORE_READ
 #ifndef IFS_BTRFS_FIRMWARE
-                   | IFS_FS_CORE_CREATE
+                   | IFS_FS_CORE_CREATE | IFS_FS_CORE_WRITE | IFS_FS_CORE_TRUNCATE
 #endif
     },
     .probe = probe,
@@ -785,7 +806,7 @@ static const IfsFsCoreOpsV2 core = {
     .directory_entry = list_directory,
     .read = read_file,
 #ifndef IFS_BTRFS_FIRMWARE
-    .create = create_entry,
+    .create = create_entry, .write = write_file, .truncate = truncate_file,
 #endif
 };
 static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)

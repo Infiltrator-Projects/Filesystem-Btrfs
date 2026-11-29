@@ -14,6 +14,7 @@ bool btrfs_digest_matches(unsigned type, const uint8_t *expected,
 void btrfs_block_digest(unsigned type,uint8_t *block,size_t bytes);
 bool btrfs_reader_stale(const BtrfsReader *);
 bool btrfs_reader_same_device(const BtrfsReader *,const BtrfsReader *);
+int btrfs_reader_change_data(BtrfsReader *,const char *,uint64_t,const void *,uint32_t,bool);
 int btrfs_reader_create(BtrfsReader *,const char *,uint32_t);
 void btrfs_seal_super(unsigned type, uint8_t *block);
 int btrfs_reader_trim(BtrfsReader *,uint64_t,uint64_t);

@@ -330,3 +330,83 @@ done:
     tx_close(&tx);
     return rc;
 }
+
+int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
+                             const void *source,uint32_t bytes,bool truncate)
+{
+    if(!r || (!truncate && bytes && !source) || bytes>UINT64_MAX-offset)
+        return IFS_FS_INVALID;
+    File file;const char *name;size_t name_bytes;
+    int rc=resolve(r,path,&file,&name,&name_bytes);
+    if(rc!=IFS_FS_OK)return rc;
+    if((file.inode.mode&0170000u)!=0100000u || file.tree.owner!=5)
+        return IFS_FS_UNSUPPORTED;
+    if(file.inode.flags & ((1u<<2)|(1u<<6)))return IFS_FS_ACCESS;
+    if((file.inode.flags & (1u<<7)) && (truncate || offset!=file.inode.size))
+        return IFS_FS_ACCESS;
+    if(file.inode.flags & ~UINT64_C(0x80))return IFS_FS_UNSUPPORTED;
+    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE))return IFS_FS_ACCESS;
+    if((!truncate && !bytes) || (truncate && offset==file.inode.size))return IFS_FS_OK;
+    uint64_t end=offset+bytes;
+    uint64_t size=truncate?offset:(end>file.inode.size?end:file.inode.size);
+    if(size>=r->sector || file.inode.size>=r->sector)return IFS_FS_UNSUPPORTED;
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE];
+    Key key={file.id,EXTENT_DATA,0};
+    uint32_t index=btrfs_slot_index(leaf,key.id,key.type,key.offset), count=le32(leaf+96);
+    bool inline_data=false;
+    if(index<count) {
+        uint8_t *slot=leaf+101+25*index;
+        Key actual=disk_key(slot);
+        if(actual.id==file.id && actual.type==EXTENT_DATA) {
+            uint32_t length=le32(slot+21);
+            uint8_t *extent=leaf+101+le32(slot+17);
+            if(actual.offset || length<21 || extent[20]!=0) { rc=IFS_FS_UNSUPPORTED;goto done; }
+            if(le64(extent+8)!=file.inode.size) { rc=IFS_FS_CORRUPT;goto done; }
+            if(index+1<count) {
+                Key next=disk_key(slot+25);
+                if(next.id==file.id && next.type==EXTENT_DATA){rc=IFS_FS_UNSUPPORTED;goto done;}
+            }
+            inline_data=true;
+        }
+    }
+    uint8_t *plain=size?allocate(r,(size_t)size):NULL;
+    if(size && !plain) {rc=IFS_FS_NO_MEMORY;goto done;}
+    if(size) {
+        memset(plain,0,(size_t)size);
+        uint32_t keep=(uint32_t)(size<file.inode.size?size:file.inode.size);
+        if(keep)rc=read_contents(r,&file,0,plain,keep);
+        if(rc==IFS_FS_OK && !truncate)memcpy(plain+offset,source,bytes);
+    }
+    if(rc==IFS_FS_OK && inline_data)btrfs_leaf_remove(leaf,index);
+    if(rc==IFS_FS_OK && size) {
+        uint8_t *extent;
+        rc=tx_insert(&tx,TX_FILE,key,21+(uint32_t)size,&extent);
+        if(rc==IFS_FS_OK) {
+            infiltratr_store_le64(extent,tx.generation);
+            infiltratr_store_le64(extent+8,size);
+            memcpy(extent+21,plain,(size_t)size);
+        }
+    }
+    release(r,plain);
+    if(rc!=IFS_FS_OK)goto done;
+    uint32_t inode_bytes;
+    uint8_t *inode_item=tx_find(leaf,(Key){file.id,INODE_ITEM,0},&inode_bytes);
+    if(!inode_item || inode_bytes!=160 || le64(inode_item+72)==UINT64_MAX) {
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    infiltratr_store_le64(inode_item+8,tx.generation);
+    infiltratr_store_le64(inode_item+16,size);infiltratr_store_le64(inode_item+24,size);
+    infiltratr_store_le64(inode_item+72,le64(inode_item+72)+1);
+    for(unsigned i=1;i<=2;++i) {
+        infiltratr_store_le64(inode_item+112+12*i,tx.now/1000000000);
+        infiltratr_store_le32(inode_item+120+12*i,(uint32_t)(tx.now%1000000000));
+    }
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
