@@ -30,6 +30,7 @@ int btrfs_reader_rename(BtrfsReader *,const char *,const char *);
 int btrfs_reader_remove(BtrfsReader *,const char *);
 int btrfs_reader_create(BtrfsReader *,const char *,uint32_t,const char *);
 void btrfs_seal_super(unsigned type, uint8_t *block);
+int btrfs_reader_resize(BtrfsReader *,uint64_t,uint32_t);
 int btrfs_reader_trim(BtrfsReader *,uint64_t,uint64_t);
 int btrfs_reader_allocation(BtrfsReader *,uint64_t,IfsFsAllocationRangeV2 *,uint32_t,uint32_t *);
 int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out);

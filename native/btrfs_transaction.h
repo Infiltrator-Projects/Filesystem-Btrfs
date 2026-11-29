@@ -15,6 +15,8 @@ typedef struct {
     uint32_t data_bytes;
     uint8_t *data;
     bool snapshot, planning;
+    uint8_t *chunk_leaf;
+    uint64_t chunk_address, resize_bytes;
 } BtrfsTransaction;
 
 static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
@@ -35,6 +37,7 @@ static void tx_close(BtrfsTransaction *tx)
     for(unsigned i=0;i<TX_COUNT;++i)release(tx->r,tx->leaf[i]);
     release(tx->r,tx->super);
     release(tx->r,tx->data);
+    release(tx->r,tx->chunk_leaf);
 }
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
@@ -166,10 +169,10 @@ static int tx_move_roots(BtrfsTransaction *tx)
 /* Rebuild only this group's extent-form free-space runs from its complete
  * edited allocation leaf. Ownership and used-byte totals do not change when
  * replacing an equal number of private metadata leaves. */
-static int tx_free_runs(BtrfsTransaction *tx)
+static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
 {
     uint8_t *free_leaf=tx->leaf[TX_FREE],*extents=tx->leaf[TX_EXTENT];
-    uint64_t start=tx->chunk->logical,end=start+tx->chunk->length,cursor=start;
+    uint64_t start=group->logical,end=start+group->length,cursor=start;
     for(unsigned i=le32(free_leaf+96);i>0;--i) {
         Key k=disk_key(free_leaf+101+25*(i-1));
         if(k.id<start || k.id>=end || k.type==198)continue;
@@ -194,7 +197,7 @@ static int tx_free_runs(BtrfsTransaction *tx)
         cursor=next+length;
     }
     uint32_t size;
-    uint8_t *info=tx_find(free_leaf,(Key){start,198,tx->chunk->length},&size);
+    uint8_t *info=tx_find(free_leaf,(Key){start,198,group->length},&size);
     if(!info || size!=8)return IFS_FS_CORRUPT;
     infiltratr_store_le32(info,runs);
     return IFS_FS_OK;
@@ -204,8 +207,16 @@ static int tx_publish(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
     int rc=tx_move_roots(tx);
-    if(rc==IFS_FS_OK)rc=tx_free_runs(tx);
+    if(rc==IFS_FS_OK)rc=tx_group_free_runs(tx,tx->chunk);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
+    if(tx->chunk_leaf) {
+        uint64_t physical;
+        rc=physical_copy(r,tx->chunk_address,r->node,2,0,&physical);
+        if(rc!=IFS_FS_OK)return rc;
+        btrfs_block_digest(r->checksum_type,tx->chunk_leaf,r->node);
+        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->chunk_leaf,r->node);
+        if(rc!=IFS_FS_OK)return rc;
+    }
     if(tx->data_bytes) {
         uint64_t data_at=tx->fresh+tx->trees*(uint64_t)r->node;
         uint64_t physical=tx->chunk->physical[0]+(data_at-tx->chunk->logical);
@@ -223,6 +234,13 @@ static int tx_publish(BtrfsTransaction *tx)
     infiltratr_store_le64(super+72,tx->generation);
     infiltratr_store_le64(super+80,tx->fresh);
     infiltratr_store_le64(super+120,tx->used);
+    uint64_t volume_bytes=tx->resize_bytes?tx->resize_bytes:r->total;
+    if(tx->resize_bytes) {
+        infiltratr_store_le64(super+88,tx->chunk_address);
+        infiltratr_store_le64(super+164,tx->generation);
+        infiltratr_store_le64(super+112,volume_bytes);
+        infiltratr_store_le64(super+209,volume_bytes);
+    }
     if(le64(super+563)==r->generation)infiltratr_store_le64(super+563,tx->generation);
     /* Rotate past the previous backup set while retaining prior entries.
      * Read unchanged root identities from the original, verified roots. */
@@ -247,7 +265,7 @@ static int tx_publish(BtrfsTransaction *tx)
         infiltratr_store_le64(backup+i*16+8,generation);
         backup[152+i]=(uint8_t)level;
     }
-    infiltratr_store_le64(backup+96,r->total);infiltratr_store_le64(backup+104,tx->used);
+    infiltratr_store_le64(backup+96,volume_bytes);infiltratr_store_le64(backup+104,tx->used);
     infiltratr_store_le64(backup+112,1);
     const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
     /* Once publication starts an I/O error can leave the newer generation
@@ -261,6 +279,7 @@ static int tx_publish(BtrfsTransaction *tx)
         if(rc!=IFS_FS_OK)return rc;
         if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
     }
+    if(tx->resize_bytes)r->total=r->device_bytes=tx->resize_bytes;
     r->used=tx->used;
     if(tx->trees>TX_CSUM)
         r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,0};
@@ -1486,5 +1505,95 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     if(rc==IFS_FS_OK)rc=tx_publish(&tx);
 done:
     release(r,restored);tx_close(&tx);
+    return rc;
+}
+
+int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
+{
+    if(!r || flags || !bytes || bytes>r->host.volume_bytes || bytes%r->sector)
+        return IFS_FS_INVALID;
+    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE))return IFS_FS_ACCESS;
+    if(bytes==r->device_bytes)return IFS_FS_OK;
+    if(bytes<r->used || r->device_bytes!=r->total)return IFS_FS_UNSUPPORTED;
+    const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
+    for(unsigned i=0;i<3;++i)
+        if((bytes>=mirrors[i]+4096)!=(r->device_bytes>=mirrors[i]+4096))
+            return IFS_FS_UNSUPPORTED;
+    for(size_t i=0;i<r->mappings;++i) {
+        const Mapping *m=&r->map[i];
+        for(unsigned j=0;j<m->stripes;++j)
+            if(m->physical[j]>bytes || m->length>bytes-m->physical[j])
+                return IFS_FS_NO_SPACE;
+    }
+    BtrfsTransaction tx={0};
+    int rc=tx_open(&tx,r,0,false);
+    if(rc!=IFS_FS_OK)goto done;
+    Tree tree={le64(tx.super+88),le64(tx.super+164),3,tx.super[199]};
+    if(tree.level){rc=IFS_FS_UNSUPPORTED;goto done;}
+    const Mapping *system=NULL;
+    for(size_t i=0;i<r->mappings;++i) {
+        const Mapping *m=&r->map[i];
+        if(tree.logical<m->logical || tree.logical-m->logical>=m->length)continue;
+        if(m->flags!=2 || m->stripes!=1 || m->logical<65536 ||
+           m->physical[0]<(UINT64_C(1)<<20))break;
+        system=m;
+    }
+    if(!system){rc=IFS_FS_UNSUPPORTED;goto done;}
+    for(unsigned i=0;i<3;++i)
+        if(system->physical[0]<mirrors[i]+65536 && mirrors[i]<system->physical[0]+system->length)
+            {rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint32_t count,size;
+    rc=load_node(r,tree,NULL,NULL,&tx.chunk_leaf,&count);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *device=tx_find(tx.chunk_leaf,(Key){1,216,r->device},&size);
+    if(!device || size!=98 || memcmp(device,tx.super+201,98)){rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint64_t start=system->logical,end=start+system->length,cursor=start,owned=0;
+    uint8_t *extent=tx.leaf[TX_EXTENT];
+    uint8_t *info=tx_find(tx.leaf[TX_FREE],(Key){start,198,system->length},&size);
+    if(!info || size!=8 || le32(info+4)){rc=IFS_FS_UNSUPPORTED;goto done;}
+    /* Validate every free gap against the free-space tree before moving the
+     * chunk root. The system chunk has no file allocations or mirror stripes. */
+    for(unsigned i=0;i<=le32(extent+96);++i) {
+        uint64_t next=end;
+        if(i<le32(extent+96)) {
+            Key k=disk_key(extent+101+25*i);
+            if(k.id<start || k.id>=end || (k.type!=168 && k.type!=169))continue;
+            if(k.type!=169 || k.id<cursor || k.id%r->sector || r->node>end-k.id) {
+                rc=IFS_FS_UNSUPPORTED;goto done;
+            }
+            next=k.id;owned+=r->node;
+        }
+        if(next>cursor) {
+            FreeSpaceRange range={.chunk=system,.cursor=cursor,.end=next,.previous=start};
+            rc=walk(r,r->free_space,NULL,NULL,(Key){start,0,0},(Key){next-1,UINT8_MAX,UINT64_MAX},
+                    false,confirm_free_item,&range);
+            if(rc!=STOP){if(rc==IFS_FS_OK)rc=IFS_FS_CORRUPT;goto done;}
+            if(!tx.chunk_address && next-cursor>=r->node)tx.chunk_address=cursor;
+        }
+        if(next<end)cursor=next+r->node;
+    }
+    if(!tx.chunk_address){rc=IFS_FS_NO_SPACE;goto done;}
+    uint8_t *group=tx_find(extent,(Key){start,192,system->length},&size);
+    if(!group || size!=24 || le64(group)!=owned || le64(group+8)!=256 ||
+       le64(group+16)!=2){rc=IFS_FS_CORRUPT;goto done;}
+    Key old={tree.logical,169,0};
+    uint8_t *ref=tx_find(extent,old,&size);
+    if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=tree.generation ||
+       le64(ref+16)!=2 || ref[24]!=176 || le64(ref+25)!=3){rc=IFS_FS_UNSUPPORTED;goto done;}
+    rc=tx_erase(&tx,TX_EXTENT,old);
+    if(rc==IFS_FS_OK)rc=tx_insert(&tx,TX_EXTENT,(Key){tx.chunk_address,169,0},33,&ref);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(ref,1);infiltratr_store_le64(ref+8,tx.generation);
+    infiltratr_store_le64(ref+16,2);ref[24]=176;infiltratr_store_le64(ref+25,3);
+    rc=tx_group_free_runs(&tx,system);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(device+8,bytes);
+    infiltratr_store_le64(tx.chunk_leaf+48,tx.chunk_address);
+    infiltratr_store_le64(tx.chunk_leaf+80,tx.generation);
+    tx.resize_bytes=bytes;
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
     return rc;
 }

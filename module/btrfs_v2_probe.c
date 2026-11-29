@@ -735,6 +735,7 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
     return finished(m,rc);
 }
 #ifndef IFS_BTRFS_FIRMWARE
+static int resize_volume(void *,uint64_t,uint32_t);
 static int trim_volume(void *handle,uint64_t offset,uint64_t length)
 {
     int rc;
@@ -763,13 +764,13 @@ static const IfsFsVolumeOpsV2 volume_ops = {
                IFS_FS_VOLUME_SYNC |
                IFS_FS_VOLUME_CHECK | IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_REPAIR
 #ifndef IFS_BTRFS_FIRMWARE
-               | IFS_FS_VOLUME_TRIM | IFS_FS_VOLUME_FORMAT
+               | IFS_FS_VOLUME_RESIZE | IFS_FS_VOLUME_TRIM | IFS_FS_VOLUME_FORMAT
 #endif
     },
     .query = query_volume, .label=volume_label,.set_label=set_volume_label,
     .sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume
 #ifndef IFS_BTRFS_FIRMWARE
-    ,.trim = trim_volume, .format = format_volume
+    ,.resize = resize_volume, .trim = trim_volume, .format = format_volume
 #endif
 };
 static int list_snapshot(void *handle,uint32_t index,IfsFsSnapshotV2 *out)
@@ -910,6 +911,11 @@ static int rename_entry(void *volume,const char *old_path,const char *new_path)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_rename(m->reader,old_path,new_path)) : rc;
+}
+static int resize_volume(void *volume,uint64_t bytes,uint32_t flags)
+{
+    int rc;Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_resize(m->reader,bytes,flags)) : rc;
 }
 static int revert_snapshot(void *volume,uint64_t id,uint32_t flags)
 {
