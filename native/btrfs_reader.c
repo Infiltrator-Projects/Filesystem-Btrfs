@@ -606,6 +606,10 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         if(mounted_super(r, raw, at)){memcpy(source,raw,4096u);found=1u;break;}
     }
     if(!found){rc=IFS_FS_CORRUPT;goto done;}
+    /* A failed write or flush can leave different labels in otherwise
+     * valid mirrors. Fence the mounted view before the first write, just
+     * as for root publication, until all mirror copies are durable. */
+    r->stale=true;
     for(unsigned reverse=3u;reverse;--reverse) {
         uint64_t at=mirrors[reverse-1u];
         if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
@@ -617,6 +621,7 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
         if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
     }
     memset(r->label,0,sizeof(r->label));memcpy(r->label,label,length);
+    r->stale=false;
     rc=IFS_FS_OK;
 done:
     release(r,raw);release(r,source);return rc;
