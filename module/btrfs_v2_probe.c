@@ -259,8 +259,15 @@ static int open_file(void *volume,const char *path,uint32_t flags,void **out)
 {
     if(!out || !ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
     *out=NULL;
-    if(flags&~(IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW))return IFS_FS_UNSUPPORTED;
+    uint32_t allowed=IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW;
+#ifndef IFS_BTRFS_FIRMWARE
+    allowed|=IFS_FS_OPEN_WRITE;
+#endif
+    if(flags&~allowed)return IFS_FS_UNSUPPORTED;
     Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
+    if((flags&IFS_FS_OPEN_WRITE) && ((m->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(m->host.capabilities&IFS_FS_HOST_EXCLUSIVE) || !(m->host.capabilities&IFS_FS_HOST_DURABLE)))
+        return finished(m,IFS_FS_ACCESS);
     char *target=NULL; uint64_t size;
     int rc=btrfs_reader_open_path(m->reader,path,(flags & IFS_FS_OPEN_NOFOLLOW)!=0,
                                   false,&target,&size);
@@ -305,9 +312,13 @@ static int pread_file(void *volume,void *file,uint64_t offset,void *destination,
     *read_bytes=0u;
     Mount *m;OpenHandle *state=acquire_open(volume,file,0u,&m);
     if(!state)return IFS_FS_INVALID;
-    uint32_t take=offset>=state->size?0u:
-        (state->size-offset<capacity?(uint32_t)(state->size-offset):capacity);
-    int rc=take?btrfs_reader_read(m->reader,state->path,offset,destination,take):IFS_FS_OK;
+    if(!(state->flags&IFS_FS_OPEN_READ))return finish_open(m,state,IFS_FS_ACCESS);
+    char name[256];IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),.name=name,.name_capacity=sizeof(name)};
+    int rc=btrfs_reader_stat(m->reader,state->path,&entry);
+    if(rc!=IFS_FS_OK)return finish_open(m,state,rc);
+    uint64_t available=offset<entry.size_bytes?entry.size_bytes-offset:0;
+    uint32_t take=available<capacity?(uint32_t)available:capacity;
+    rc=take?btrfs_reader_read(m->reader,state->path,offset,destination,take):IFS_FS_OK;
     if(rc==IFS_FS_OK)*read_bytes=take;
     return finish_open(m,state,rc);
 }
@@ -319,9 +330,33 @@ static int next_directory(void *volume,void *cursor,IfsFsEntryV2 *entry)
     if(rc==IFS_FS_OK)++state->index;
     return finish_open(m,state,rc);
 }
+static int sync_open_file(void *volume,void *file,uint32_t flags)
+{
+    if(flags&~IFS_FS_SYNC_ALL)return IFS_FS_INVALID;
+    Mount *m;OpenHandle *state=acquire_open(volume,file,0u,&m);
+    if(!state)return IFS_FS_INVALID;
+    int rc=IFS_FS_OK;
+    if(!(m->host.capabilities&IFS_FS_HOST_READ_ONLY)) {
+        if(!m->host.flush || !(m->host.capabilities&IFS_FS_HOST_DURABLE))rc=IFS_FS_ACCESS;
+        else if(m->host.flush(m->host.context))rc=IFS_FS_IO_ERROR;
+    }
+    return finish_open(m,state,rc);
+}
+#ifndef IFS_BTRFS_FIRMWARE
+static int pwrite_file(void *,void *,uint64_t,const void *,uint32_t,uint32_t *);
+static int resize_file(void *,void *,uint64_t);
+#endif
 static const IfsFsHandlesV2 handle_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(handle_ops),IFS_FS_GROUP_HANDLES,0u,
-             IFS_FS_HANDLE_OPEN|IFS_FS_HANDLE_READ|IFS_FS_HANDLE_DIR},
+             IFS_FS_HANDLE_OPEN|IFS_FS_HANDLE_READ|IFS_FS_HANDLE_DIR|IFS_FS_HANDLE_SYNC
+#ifndef IFS_BTRFS_FIRMWARE
+             |IFS_FS_HANDLE_WRITE|IFS_FS_HANDLE_RESIZE
+#endif
+    },
+    .sync=sync_open_file,
+#ifndef IFS_BTRFS_FIRMWARE
+    .pwrite=pwrite_file,.resize=resize_file,
+#endif
     .open=open_file,.close=close_file,.pread=pread_file,
     .open_dir=open_directory,.next_dir=next_directory,.close_dir=close_directory
 };
@@ -791,6 +826,41 @@ static int remove_entry(void *volume,const char *path)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_remove(m->reader,path)) : rc;
+}
+static int change_open_data(void *volume,void *file,uint64_t offset,const void *data,
+                            uint32_t bytes,bool truncate)
+{
+    if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))return IFS_FS_BUSY;
+    int rc;Mount *m=begin_mutation(volume,&rc);
+    if(m) {
+        lock_mounts();
+        OpenHandle *state=find_open(m,file,0);
+        if(state)state->active=1;
+        unlock_mounts();
+        if(!state)rc=IFS_FS_INVALID;
+        else {
+            rc=(state->flags&IFS_FS_OPEN_WRITE)?
+                btrfs_reader_change_data(m->reader,state->path,offset,data,bytes,truncate):
+                IFS_FS_ACCESS;
+            lock_mounts();state->active=0;unlock_mounts();
+        }
+        finish_mutation(m,rc);
+    }
+    atomic_flag_clear_explicit(&format_gate,memory_order_release);
+    return rc;
+}
+static int pwrite_file(void *volume,void *file,uint64_t offset,const void *data,
+                       uint32_t bytes,uint32_t *written)
+{
+    if(!written || (!data && bytes))return IFS_FS_INVALID;
+    *written=0;
+    int rc=change_open_data(volume,file,offset,data,bytes,false);
+    if(rc==IFS_FS_OK)*written=bytes;
+    return rc;
+}
+static int resize_file(void *volume,void *file,uint64_t size)
+{
+    return change_open_data(volume,file,size,NULL,0,true);
 }
 static int create_entry(void *volume,const char *path,uint32_t type)
 {
