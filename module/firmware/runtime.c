@@ -2,6 +2,7 @@
  * Freestanding byte primitives; no libc, VFS or filesystem-specific driver.
  */
 #include <stddef.h>
+#include <stdint.h>
 void *memcpy(void *restrict destination, const void *restrict source, size_t n)
 {
     unsigned char *d = destination;
@@ -40,4 +41,20 @@ size_t strlen(const char *text)
     while (*end)
         ++end;
     return (size_t)(end - text);
+}
+
+void *memmove(void *destination, const void *source, size_t bytes)
+{
+    unsigned char *out = destination;
+    const unsigned char *in = source;
+    if ((uintptr_t)out <= (uintptr_t)in) {
+        for (size_t i = 0; i < bytes; ++i)
+            out[i] = in[i];
+    } else {
+        while (bytes) {
+            --bytes;
+            out[bytes] = in[bytes];
+        }
+    }
+    return destination;
 }

@@ -2,10 +2,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(BtrfsFirmware LANGUAGES C)
 add_library(btrfs-boot MODULE ../btrfs_v2_probe.c ../../native/btrfs_checksum.c
-    ../../native/btrfs_reader.c runtime.c)
+    ../../native/btrfs_zstd.c ../../native/btrfs_reader.c runtime.c)
 set_target_properties(btrfs-boot PROPERTIES PREFIX "" OUTPUT_NAME BTRFS C_VISIBILITY_PRESET hidden)
 target_compile_features(btrfs-boot PRIVATE c_std_11)
-target_include_directories(btrfs-boot PRIVATE "${COMMON_INCLUDE_DIR}" ../../native)
+target_include_directories(btrfs-boot PRIVATE "${COMMON_INCLUDE_DIR}" ../../native
+    "${ZSTD_SOURCE_DIR}/lib" "${ZSTD_SOURCE_DIR}/build/single_file_libs")
 target_compile_definitions(btrfs-boot PRIVATE IFS_BTRFS_FIRMWARE=1)
 # Firmware uses AMD64 SysV without CET, SIMD state assumptions,
 # packed relative relocations or non-4-KiB load alignment. Hosted builds

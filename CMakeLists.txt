@@ -13,7 +13,11 @@ set(INFILTRATR_COMMON_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(infiltratr_common
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
   GIT_TAG 04a9e7c4bcf73475e30c2197a182eae9902e897f)
-FetchContent_MakeAvailable(infiltratr_common)
+FetchContent_Declare(btrfs_zstd
+  GIT_REPOSITORY https://github.com/facebook/zstd.git
+  GIT_TAG f8745da6ff1ad1e7bab384bd1f9d742439278e99
+  SOURCE_SUBDIR decoder-source-only)
+FetchContent_MakeAvailable(infiltratr_common btrfs_zstd)
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
   "#define LD_VERSION \"${PROJECT_VERSION}\"\n")
@@ -23,15 +27,16 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
 set(BTRFS_FIRMWARE_ELF "${CMAKE_CURRENT_BINARY_DIR}/firmware/BTRFS.so")
 add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
   COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
+    "-DZSTD_SOURCE_DIR=${btrfs_zstd_SOURCE_DIR}"
     -B "${CMAKE_CURRENT_BINARY_DIR}/firmware" -DCMAKE_BUILD_TYPE=Release
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
   COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/firmware"
   DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c module/btrfs_v2_probe.c
-    native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_blake2.h native/btrfs_checksum.c
+    native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_blake2.h native/btrfs_checksum.c
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)
 add_custom_target(btrfs-firmware DEPENDS "${BTRFS_FIRMWARE_ELF}")
-add_library(btrfs-driver SHARED native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
+add_library(btrfs-driver SHARED native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
 add_dependencies(btrfs-driver btrfs-firmware)
 set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS "${BTRFS_FIRMWARE_ELF}")
 add_custom_command(TARGET btrfs-driver POST_BUILD
@@ -47,6 +52,7 @@ target_link_options(btrfs-driver PRIVATE
   -Wl,-z,defs -Wl,--gc-sections
   "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/module/v2-only.map")
 target_include_directories(btrfs-driver PRIVATE
+  "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
   "${CMAKE_CURRENT_SOURCE_DIR}/native"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat"
   "${infiltratr_common_SOURCE_DIR}/include")
@@ -135,6 +141,7 @@ if(BUILD_TESTING)
   add_test(NAME btrfs-v2-duplicate-directory-corruption
     COMMAND btrfs-duplicate-directory-test)
 endif()
+install(FILES "${btrfs_zstd_SOURCE_DIR}/LICENSE" DESTINATION share/doc/Filesystem-Btrfs RENAME LICENSE.zstd)
 install(TARGETS btrfs-driver LIBRARY DESTINATION /System/Filesystems)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/Btrfs.pdf"
   DESTINATION /System/Resources/Documentation

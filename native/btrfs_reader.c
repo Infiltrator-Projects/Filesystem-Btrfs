@@ -7,6 +7,8 @@
 #include <string.h>
 #include "btrfs_inflate.h"
 #include "btrfs_lzo.h"
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
 
 #define le16 infiltratr_load_le16
 #define le32 infiltratr_load_le32
@@ -1041,6 +1043,31 @@ typedef struct {
     uint64_t offset, end, previous_end, file_size, flags;
     uint8_t *dest;
 } FileRead;
+static int read_zstd_extent(BtrfsReader *r, const uint8_t *input, size_t bytes,
+                            uint8_t *plain, size_t ram, bool regular)
+{
+    ZSTD_FrameHeader header;
+    if (ZSTD_getFrameHeader(&header, input, bytes) != 0 || header.frameType != ZSTD_frame ||
+        header.dictID || header.windowSize > 128u * 1024u ||
+        (header.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN && header.frameContentSize != ram))
+        return IFS_FS_CORRUPT;
+    size_t frame = ZSTD_findFrameCompressedSize(input, bytes);
+    if (ZSTD_isError(frame) || frame > bytes ||
+        (regular ? bytes-frame >= r->sector : bytes != frame))
+        return IFS_FS_CORRUPT;
+    size_t workspace_bytes = ZSTD_estimateDCtxSize();
+    void *workspace = allocate(r, workspace_bytes);
+    if (!workspace)
+        return IFS_FS_NO_MEMORY;
+    ZSTD_DCtx *decoder = ZSTD_initStaticDCtx(workspace, workspace_bytes);
+    int rc = IFS_FS_NO_MEMORY;
+    if (decoder) {
+        size_t produced = ZSTD_decompressDCtx(decoder, plain, ram, input, frame);
+        rc = produced == ram ? IFS_FS_OK : IFS_FS_CORRUPT;
+    }
+    release(r, workspace);
+    return rc;
+}
 static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
 {
     FileRead *d = ctx;
@@ -1069,7 +1096,7 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
              hi = d->previous_end < d->end ? d->previous_end : d->end;
     if (hi <= lo)
         return IFS_FS_OK;
-    if (p[16] > 2 || p[17] || le16(p + 18))
+    if (p[16] > 3 || p[17] || le16(p + 18))
         return IFS_FS_UNSUPPORTED;
     uint8_t *dest = d->dest + (lo - d->offset);
     if (p[16]) {
@@ -1101,8 +1128,10 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
                 rc = IFS_FS_NO_MEMORY;
             else if (p[16] == 1)
                 rc = inflate_btrfs_extent(input, bytes, plain, (size_t)ram, type == 1);
-            else
+            else if (p[16] == 2)
                 rc = lzo_btrfs_extent(input, bytes, plain, (size_t)ram, r->sector, type == 1);
+            else
+                rc = read_zstd_extent(r, input, bytes, plain, (size_t)ram, type == 1);
             if (rc == IFS_FS_OK)
                 memcpy(dest, plain + delta + (lo - k.offset), (size_t)(hi - lo));
             release(r, plain);
