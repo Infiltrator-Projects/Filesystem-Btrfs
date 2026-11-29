@@ -33,7 +33,7 @@ static void dir_record(uint8_t record[34], const char name[4])
 }
 int main(void)
 {
-    uint8_t first[34],different[34],paired[68];
+    uint8_t first[34],different[34],paired[76];
     Key indexed={256u,DIR_INDEX,0u};
     dir_record(first,"boot");
     dir_record(different,"init");
@@ -57,14 +57,23 @@ int main(void)
     /* Hash-bucket records may contain multiple entries; enforce exact
      * parent/name uniqueness there too without rejecting a hash collision
      * between distinct names. */
-    memcpy(paired,first,sizeof(first));
-    memcpy(paired+sizeof(first),different,sizeof(different));
-    DirectorySearch collision={.match="boot",.length=4u};
-    Key bucket={256u,DIR_ITEM,0u};
+    /* Distinct valid names with an independently computed CRC32C
+     * collision, not a fabricated hash bucket. */
+    const char a[]="0100fl7u",b[]="ujmevhty";
+    const uint32_t hash=UINT32_C(0xedced840);
+    CHECK(btrfs_name_hash((const uint8_t*)a,8)==hash);
+    CHECK(btrfs_name_hash((const uint8_t*)b,8)==hash);
+    memcpy(paired,first,30);store16(paired+27,8);memcpy(paired+30,a,8);
+    memcpy(paired+38,different,30);store16(paired+38+27,8);memcpy(paired+38+30,b,8);
+    DirectorySearch collision={.match=a,.length=8u};
+    Key bucket={256u,DIR_ITEM,hash};
     CHECK(dir_item(NULL,bucket,paired,sizeof(paired),&collision)==IFS_FS_OK);
     CHECK(collision.found==1u);
-    memcpy(paired+sizeof(first),first,sizeof(first));
-    DirectorySearch repeated={.match="boot",.length=4u};
+    DirectorySearch wrong_hash={.match=a,.length=8u};
+    Key invalid_bucket={256u,DIR_ITEM,hash^1u};
+    CHECK(dir_item(NULL,invalid_bucket,paired,sizeof(paired),&wrong_hash)==IFS_FS_CORRUPT);
+    memcpy(paired+38,paired,38);
+    DirectorySearch repeated={.match=a,.length=8u};
     CHECK(dir_item(NULL,bucket,paired,sizeof(paired),&repeated)==IFS_FS_CORRUPT);
     return 0;
 }
