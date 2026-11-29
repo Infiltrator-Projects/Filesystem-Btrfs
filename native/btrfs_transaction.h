@@ -679,13 +679,24 @@ static int tx_insert_slice(BtrfsTransaction *tx,Key key,const uint8_t old[53],
  * intact. All reference changes are staged in the same CoW transaction.
  * Inline files use the existing conversion path; unsupported allocation
  * layouts are rejected before the publication routine can write anything. */
-static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
-                           const void *source,uint32_t bytes)
+static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
+                            const void *source,uint32_t bytes,bool truncate)
 {
     uint64_t end=offset+bytes, start=offset-offset%r->sector;
     if(end>UINT64_MAX-(r->sector-1u))return IFS_FS_UNSUPPORTED;
-    uint64_t stop=(end+r->sector-1u)&~((uint64_t)r->sector-1u);
-    uint64_t span=stop-start;
+    uint64_t rounded=(end+r->sector-1u)&~((uint64_t)r->sector-1u);
+    uint64_t stop=rounded,span=stop-start;
+    bool shrinking=truncate && end<file.inode.size;
+    uint64_t size=truncate?end:(end>file.inode.size?end:file.inode.size);
+    if(truncate) {
+        /* At most one partial boundary sector needs CoW. Shrinking
+         * drops every extent beyond that boundary; growing preserves
+         * the old prefix and describes the new space with holes. */
+        uint64_t boundary=shrinking?end:file.inode.size;
+        start=boundary-boundary%r->sector;
+        span=boundary%r->sector?r->sector:0;
+        stop=shrinking?UINT64_MAX:start+span;
+    }
     unsigned width=btrfs_digest_size(r->checksum_type);
     if(!width || span>UINT32_MAX || span/r->sector>(r->node-126u)/width)
         return IFS_FS_UNSUPPORTED;
@@ -726,21 +737,24 @@ static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
     if(!r->implicit_holes && previous<file.inode.size) {
         rc=IFS_FS_CORRUPT;goto done;
     }
-    tx.data=allocate(r,(size_t)span);
-    if(!tx.data){rc=IFS_FS_NO_MEMORY;goto done;}
-    memset(tx.data,0,(size_t)span);
-    if(start<file.inode.size) {
-        uint64_t available=file.inode.size-start;
-        uint32_t keep=(uint32_t)(available<span?available:span);
-        rc=read_contents(r,&file,start,tx.data,keep);
-        if(rc!=IFS_FS_OK)goto done;
+    if(span) {
+        tx.data=allocate(r,(size_t)span);
+        if(!tx.data){rc=IFS_FS_NO_MEMORY;goto done;}
+        memset(tx.data,0,(size_t)span);
+        uint64_t keep_end=shrinking?end:file.inode.size;
+        if(start<keep_end) {
+            uint64_t available=keep_end-start;
+            uint32_t keep=(uint32_t)(available<span?available:span);
+            rc=read_contents(r,&file,start,tx.data,keep);
+            if(rc!=IFS_FS_OK)goto done;
+        }
+        if(!truncate)memcpy(tx.data+(size_t)(offset-start),source,bytes);
     }
-    memcpy(tx.data+(size_t)(offset-start),source,bytes);
     for(uint32_t i=last;i>first;) {
         uint8_t *slot=leaf+101+25*(--i);Key key=disk_key(slot);
         uint8_t old[53];memcpy(old,leaf+101+le32(slot+17),53);
         uint64_t extent_end=key.offset+le64(old+45);
-        if(extent_end<=start || key.offset>=stop)continue;
+        if(start==stop || extent_end<=start || key.offset>=stop)continue;
         uint64_t lo=key.offset>start?key.offset:start;
         uint64_t hi=extent_end<stop?extent_end:stop;
         uint64_t left=lo-key.offset,right=extent_end-hi;
@@ -759,7 +773,7 @@ static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
     /* Old-format volumes describe gaps explicitly. The new allocation
      * starts at start, not zero, so a sparse extension consumes no data
      * blocks for the gap. */
-    if(!r->implicit_holes && start>previous) {
+    if(!r->implicit_holes && !truncate && start>previous) {
         uint8_t *hole;
         rc=tx_insert(&tx,TX_FILE,(Key){file.id,EXTENT_DATA,previous},53,&hole);
         if(rc!=IFS_FS_OK)goto done;
@@ -767,8 +781,21 @@ static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
         infiltratr_store_le64(hole+8,start-previous);
         hole[20]=1;infiltratr_store_le64(hole+45,start-previous);
     }
-    rc=tx_add_file_allocation(&tx,file.id,start);
-    if(rc!=IFS_FS_OK)goto done;
+    if(span) {
+        rc=tx_add_file_allocation(&tx,file.id,start);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    if(truncate && !shrinking && !r->implicit_holes) {
+        uint64_t hole_start=previous>start+span?previous:start+span;
+        if(rounded>hole_start) {
+            uint8_t *hole;
+            rc=tx_insert(&tx,TX_FILE,(Key){file.id,EXTENT_DATA,hole_start},53,&hole);
+            if(rc!=IFS_FS_OK)goto done;
+            infiltratr_store_le64(hole,tx.generation);
+            infiltratr_store_le64(hole+8,rounded-hole_start);
+            hole[20]=1;infiltratr_store_le64(hole+45,rounded-hole_start);
+        }
+    }
     uint32_t inode_bytes;
     uint8_t *item=tx_find(leaf,(Key){file.id,INODE_ITEM,0},&inode_bytes);
     if(!item || inode_bytes!=160 || le64(item+72)==UINT64_MAX ||
@@ -776,7 +803,7 @@ static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
         rc=IFS_FS_CORRUPT;goto done;
     }
     infiltratr_store_le64(item+8,tx.generation);
-    infiltratr_store_le64(item+16,end>file.inode.size?end:file.inode.size);
+    infiltratr_store_le64(item+16,size);
     infiltratr_store_le64(item+24,le64(item+24)-removed+span);
     infiltratr_store_le64(item+72,le64(item+72)+1);
     for(unsigned i=1;i<=2;++i) {
@@ -803,9 +830,9 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE)))return IFS_FS_ACCESS;
     if(!relocate && ((!truncate && !bytes) || (truncate && offset==file.inode.size)))return IFS_FS_OK;
     uint64_t end=offset+bytes;
-    if(!truncate && !relocate && !planning && bytes &&
+    if(!relocate && !planning && (truncate || bytes) &&
        (file.inode.size>=r->sector || end>=r->sector)) {
-        rc=tx_write_window(r,file,offset,source,bytes);
+        rc=tx_change_window(r,file,offset,source,bytes,truncate);
         /* The legacy whole-file path remains necessary for inline extents.
          * Only an explicit unsupported result can select it: I/O failures
          * must never trigger a second publication attempt. */
