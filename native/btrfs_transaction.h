@@ -273,11 +273,23 @@ static int tx_publish(BtrfsTransaction *tx)
     r->stale=true;
     for(unsigned i=3;i>0;--i) {
         uint64_t at=mirrors[i-1];
-        if(at>r->device_bytes || 4096>r->device_bytes-at)continue;
+        if(at>volume_bytes || 4096>volume_bytes-at)continue;
         infiltratr_store_le64(super+48,at); btrfs_seal_super(r->checksum_type,super);
         rc=ifs_fs_host_write_bytes_v2(&r->host,at,super,4096);
         if(rc!=IFS_FS_OK)return rc;
         if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+    }
+    if(tx->resize_bytes && volume_bytes<r->device_bytes) {
+        /* The new primary is durable. Retire old mirrors which would
+         * otherwise identify the released tail as part of this member. */
+        memset(super,0,4096);
+        for(unsigned i=0;i<3;++i) {
+            uint64_t at=mirrors[i];
+            if(at+4096<=volume_bytes || at+4096>r->device_bytes)continue;
+            rc=ifs_fs_host_write_bytes_v2(&r->host,at,super,4096);
+            if(rc!=IFS_FS_OK)return rc;
+            if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+        }
     }
     if(tx->resize_bytes)r->total=r->device_bytes=tx->resize_bytes;
     r->used=tx->used;
@@ -1517,9 +1529,6 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     if(bytes==r->device_bytes)return IFS_FS_OK;
     if(bytes<r->used || r->device_bytes!=r->total)return IFS_FS_UNSUPPORTED;
     const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
-    for(unsigned i=0;i<3;++i)
-        if((bytes>=mirrors[i]+4096)!=(r->device_bytes>=mirrors[i]+4096))
-            return IFS_FS_UNSUPPORTED;
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
         for(unsigned j=0;j<m->stripes;++j)
