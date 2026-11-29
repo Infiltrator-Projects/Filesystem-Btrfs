@@ -392,6 +392,8 @@ static int get_acl(void *handle,const char *path,void *data,uint32_t capacity,ui
 }
 #ifndef IFS_BTRFS_FIRMWARE
 static int set_metadata(void *,const char *,const IfsFsMetadataV2 *);
+static int set_xattr(void *,const char *,const char *,const void *,uint32_t,uint32_t);
+static int set_acl(void *,const char *,const void *,uint32_t);
 static int create_hardlink(void *,const char *,const char *);
 static int create_symlink(void *,const char *,const char *);
 #endif
@@ -400,11 +402,11 @@ static const IfsFsMetadataOpsV2 metadata_ops={
              IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|
              IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL
 #ifndef IFS_BTRFS_FIRMWARE
-             |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_MODE
+             |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_XATTR|IFS_FS_META_SET_ACL|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_MODE
 #endif
     },
 #ifndef IFS_BTRFS_FIRMWARE
-    .symlink=create_symlink,.hardlink=create_hardlink,.set=set_metadata,
+    .set_xattr=set_xattr,.set_acl=set_acl,.symlink=create_symlink,.hardlink=create_hardlink,.set=set_metadata,
 #endif
     .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr,.get_acl=get_acl
 };
@@ -937,6 +939,16 @@ static int set_metadata(void *volume,const char *path,const IfsFsMetadataV2 *upd
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_set_metadata(m->reader,path,update)) : rc;
+}
+static int set_xattr(void *volume,const char *path,const char *key,const void *data,
+                     uint32_t bytes,uint32_t flags)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_set_xattr(m->reader,path,key,data,bytes,flags)) : rc;
+}
+static int set_acl(void *volume,const char *path,const void *data,uint32_t bytes)
+{
+    return set_xattr(volume,path,"system.posix_acl_access",data,bytes,0);
 }
 static int create_hardlink(void *volume,const char *existing,const char *path)
 {

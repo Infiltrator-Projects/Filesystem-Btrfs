@@ -869,3 +869,98 @@ done:
     tx_close(&tx);
     return rc;
 }
+
+static int tx_acl_mode(const uint8_t *data,uint32_t bytes,uint32_t *mode)
+{
+    if(bytes<28 || (bytes-4)%8 || le32(data)!=2)return IFS_FS_INVALID;
+    unsigned previous=0,seen=0,owner=0,group=0,mask=0,other=0;
+    uint32_t last_id=0;
+    for(uint32_t i=4;i<bytes;i+=8) {
+        unsigned tag=le16(data+i),perm=le16(data+i+2);
+        uint32_t id=le32(data+i+4);
+        bool named=tag==2 || tag==8;
+        if((tag!=1 && tag!=2 && tag!=4 && tag!=8 && tag!=16 && tag!=32) ||
+           perm>7 || tag<previous || (!named && (seen&tag)) ||
+           (named ? id==UINT32_MAX || (tag==previous && id<=last_id) : id!=UINT32_MAX))
+            return IFS_FS_INVALID;
+        seen|=tag;previous=tag;last_id=id;
+        if(tag==1)owner=perm;
+        if(tag==4)group=perm;
+        if(tag==16)mask=perm;
+        if(tag==32)other=perm;
+    }
+    if((seen&37)!=37 || ((seen&10) && !(seen&16)))return IFS_FS_INVALID;
+    *mode=(*mode&~0777u)|(owner<<6)|((seen&16?mask:group)<<3)|other;
+    return IFS_FS_OK;
+}
+
+int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
+                           const void *data,uint32_t bytes,uint32_t flags)
+{
+    if(!r || !key || (bytes && !data) || flags>2)return IFS_FS_INVALID;
+    size_t n=strlen(key);
+    if(!n || n>255 || bytes>UINT16_MAX)return IFS_FS_INVALID;
+    bool access=!strcmp(key,"system.posix_acl_access"), def=!strcmp(key,"system.posix_acl_default");
+    if(!access && !def && !(n>5 && !memcmp(key,"user.",5)) &&
+       !(n>8 && !memcmp(key,"trusted.",8)) && !(n>9 && !memcmp(key,"security.",9)))
+        return IFS_FS_UNSUPPORTED;
+    File f;const char *name;size_t length;
+    int rc=resolve(r,path,&f,&name,&length);
+    if(rc!=IFS_FS_OK)return rc;
+    if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    uint32_t mode=f.inode.mode;
+    if(access || def) {
+        if(!data || (def && (mode&0170000u)!=0040000u) || (mode&0170000u)==0120000u)
+            return IFS_FS_INVALID;
+        rc=tx_acl_mode(data,bytes,&mode);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r,0,false);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE],*p;
+    Key hash={f.id,XATTR_ITEM,btrfs_name_hash((const uint8_t *)key,n)};
+    uint32_t size=0,at=0,remove=0;
+    p=tx_find(leaf,hash,&size);
+    for(uint32_t pos=0;pos<size;) {
+        if(size-pos<30){rc=IFS_FS_CORRUPT;goto done;}
+        const uint8_t *v=p+pos;
+        unsigned k=le16(v+27),value=le16(v+25);
+        if(!k || k>255 || k+value>size-pos-30 || v[29]!=8 ||
+           btrfs_name_hash(v+30,k)!=hash.offset){rc=IFS_FS_CORRUPT;goto done;}
+        if(k==n && !memcmp(v+30,key,n)) {
+            if(remove){rc=IFS_FS_CORRUPT;goto done;}
+            at=pos;remove=30+k+value;
+        }
+        pos+=30+k+value;
+    }
+    if(flags==1 && remove){rc=IFS_FS_EXISTS;goto done;}
+    if(flags==2 && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
+    uint32_t keep=size-remove,append=30+(uint32_t)n+bytes;
+    if(keep+append>r->node-126){rc=IFS_FS_NO_SPACE;goto done;}
+    uint8_t *saved=keep?allocate(r,keep):NULL;
+    if(keep && !saved){rc=IFS_FS_NO_MEMORY;goto done;}
+    if(keep) {
+        memcpy(saved,p,at);
+        memcpy(saved+at,p+at+remove,keep-at);
+    }
+    if(p)btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,hash.id,hash.type,hash.offset));
+    rc=tx_insert(&tx,TX_FILE,hash,keep+append,&p);
+    if(rc==IFS_FS_OK && keep)memcpy(p,saved,keep);
+    release(r,saved);
+    if(rc!=IFS_FS_OK)goto done;
+    p+=keep;
+    infiltratr_store_le64(p+17,tx.generation);infiltratr_store_le16(p+25,(uint16_t)bytes);
+    infiltratr_store_le16(p+27,(uint16_t)n);p[29]=8;
+    memcpy(p+30,key,n);if(bytes)memcpy(p+30+n,data,bytes);
+    p=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
+    if(!p || size!=160 || le64(p+72)==UINT64_MAX){rc=IFS_FS_CORRUPT;goto done;}
+    if(access)infiltratr_store_le32(p+52,mode);
+    infiltratr_store_le64(p+8,tx.generation);infiltratr_store_le64(p+72,le64(p+72)+1);
+    tx_store_time(p+124,(int64_t)tx.now);
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
