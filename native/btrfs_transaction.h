@@ -4,6 +4,7 @@
  * committed allocation trees, flush their contents, then publish the roots.
  */
 #include "btrfs_leaf.h"
+#include "btrfs_sha256.h"
 enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_CSUM, TX_UUID, TX_COUNT };
 typedef struct {
     BtrfsReader *r;
@@ -1401,11 +1402,47 @@ static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs)
 }
 static int tx_file_digest(BtrfsReader *r,File f,uint8_t digest[32])
 {
-    if(!f.inode.size || f.inode.size>UINT32_MAX)return IFS_FS_UNSUPPORTED;
-    uint8_t *data=allocate(r,(size_t)f.inode.size);
+    /* Verification hashes the logical file, including holes, without
+     * allocating the complete file a second time. Every read retains the
+     * normal native extent checksum and decompression checks. */
+    enum { DIGEST_WINDOW=65536 };
+    if(!f.inode.size || f.inode.size>UINT64_MAX/8u)return IFS_FS_UNSUPPORTED;
+    uint32_t capacity=f.inode.size<DIGEST_WINDOW?(uint32_t)f.inode.size:DIGEST_WINDOW;
+    uint8_t *data=allocate(r,capacity);
     if(!data)return IFS_FS_NO_MEMORY;
-    int rc=read_contents(r,&f,0,data,(uint32_t)f.inode.size);
-    if(rc==IFS_FS_OK)btrfs_digest(2,data,(size_t)f.inode.size,digest);
+    int rc=IFS_FS_OK;
+    if(f.inode.size<=DIGEST_WINDOW) {
+        rc=read_contents(r,&f,0,data,capacity);
+        if(rc==IFS_FS_OK)btrfs_sha256(data,capacity,digest);
+    } else {
+        uint32_t state[]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                          0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+        uint8_t final[64]={0};
+        unsigned tail=0;
+        for(uint64_t offset=0;offset<f.inode.size;) {
+            if(r->host.cancelled && r->host.cancelled(r->host.context)) {
+                rc=IFS_FS_BUSY;break;
+            }
+            uint64_t remaining=f.inode.size-offset;
+            uint32_t n=remaining<capacity?(uint32_t)remaining:capacity;
+            rc=read_contents(r,&f,offset,data,n);
+            if(rc!=IFS_FS_OK)break;
+            uint32_t pos=0;
+            for(;n-pos>=64u;pos+=64u)sha256_block(state,data+pos);
+            tail=n-pos;
+            if(tail)memcpy(final,data+pos,tail);
+            offset+=n;
+        }
+        if(rc==IFS_FS_OK) {
+            final[tail]=0x80;
+            if(tail>=56u) {
+                sha256_block(state,final);memset(final,0,sizeof(final));
+            }
+            infiltratr_store_be64(final+56,f.inode.size*8u);
+            sha256_block(state,final);
+            for(unsigned i=0;i<8;++i)infiltratr_store_be32(digest+4*i,state[i]);
+        }
+    }
     release(r,data);
     return rc;
 }
