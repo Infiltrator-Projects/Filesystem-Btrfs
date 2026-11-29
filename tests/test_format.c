@@ -95,11 +95,39 @@ int main(int argc,char **argv)
     CHECK(vol->set_label(mount,"WritableBTRFS")==IFS_FS_OK);
     CHECK(core->create && core->write && core->remove && core->rename && core->truncate);
     CHECK(core->create(mount,"/payload",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
-    uint8_t payload[8192],got[8192];
+    uint8_t payload[12288],got[12288];
     for(size_t i=0;i<sizeof(payload);++i)payload[i]=(uint8_t)(i*31u+i/251u);
     CHECK(core->write(mount,"/payload",0,payload,sizeof(payload))==IFS_FS_OK);
     CHECK(core->read(mount,"/payload",0,got,sizeof(got))==IFS_FS_OK &&
           !memcmp(payload,got,sizeof(got)));
+    const IfsFsDefragOpsV2 *defrag=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    CHECK(defrag && defrag->map);
+    IfsFsExtentV2 original[4],edited[4];uint32_t runs=0;
+    CHECK(defrag->map(mount,"/payload",0,original,4,&runs)==IFS_FS_OK && runs==1);
+    /* A tiny unaligned write inside the middle sector must preserve the
+     * physical addresses of both adjacent slices of the old extent. */
+    const uint8_t patch[]={0xab,0xcd,0xef,0x12,0x34};
+    CHECK(core->write(mount,"/payload",4103,patch,sizeof(patch))==IFS_FS_OK);
+    memcpy(payload+4103,patch,sizeof(patch));
+    CHECK(core->read(mount,"/payload",0,got,sizeof(got))==IFS_FS_OK &&
+          !memcmp(payload,got,sizeof(got)));
+    CHECK(defrag->map(mount,"/payload",0,edited,4,&runs)==IFS_FS_OK && runs==3);
+    CHECK(edited[0].physical_offset==original[0].physical_offset &&
+          edited[0].length==4096 && edited[1].length==4096 &&
+          edited[2].physical_offset==original[0].physical_offset+8192 &&
+          edited[2].length==4096);
+    /* A large gap must remain sparse instead of being materialised. */
+    CHECK(core->create(mount,"/sparse",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK);
+    uint64_t free_before=info.free_bytes;
+    CHECK(core->write(mount,"/sparse",1048579,patch,sizeof(patch))==IFS_FS_OK);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK && info.free_bytes<=free_before &&
+          free_before-info.free_bytes<65536);
+    CHECK(core->stat(mount,"/sparse",&entry)==IFS_FS_OK && entry.size_bytes==1048584);
+    CHECK(core->read(mount,"/sparse",524288,got,4096)==IFS_FS_OK);
+    for(unsigned i=0;i<4096;++i)CHECK(got[i]==0);
+    CHECK(core->read(mount,"/sparse",1048576,got,8)==IFS_FS_OK &&
+          !got[0] && !got[1] && !got[2] && !memcmp(got+3,patch,sizeof(patch)));
     /* Force a level-one filesystem tree using enough directory and inode
      * records to exceed the formatter's 4 KiB leaf. */
     char path[64];
@@ -108,15 +136,17 @@ int main(int argc,char **argv)
         CHECK(core->create(mount,path,IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     }
     CHECK(core->stat(mount,"/file-23",&entry)==IFS_FS_OK);
-    const IfsFsDefragOpsV2 *defrag=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
     void *plan=NULL;
     CHECK(defrag && defrag->plan && defrag->execute && defrag->verify && defrag->release_plan);
     before=m.writes;
     CHECK(defrag->plan(mount,"/payload",0,&plan)==IFS_FS_OK && plan && m.writes==before);
     uint64_t moved=UINT64_MAX;
-    CHECK(defrag->execute(mount,plan,&moved)==IFS_FS_OK && moved==0);
+    CHECK(defrag->execute(mount,plan,&moved)==IFS_FS_OK && moved==sizeof(payload));
     CHECK(defrag->verify(mount,plan)==IFS_FS_OK);
     defrag->release_plan(mount,plan);
+    CHECK(defrag->map(mount,"/payload",0,edited,4,&runs)==IFS_FS_OK && runs==1);
+    CHECK(core->read(mount,"/payload",0,got,sizeof(got))==IFS_FS_OK &&
+          !memcmp(payload,got,sizeof(got)));
     CHECK(core->rename(mount,"/payload","/renamed")==IFS_FS_OK);
     CHECK(core->truncate(mount,"/renamed",4096)==IFS_FS_OK);
     for(unsigned i=0;i<24;++i) {
@@ -129,6 +159,9 @@ int main(int argc,char **argv)
           !strcmp(label,"WritableBTRFS"));
     CHECK(core->stat(mount,"/renamed",&entry)==IFS_FS_OK && entry.size_bytes==4096);
     CHECK(core->read(mount,"/renamed",0,got,4096)==IFS_FS_OK && !memcmp(payload,got,4096));
+    CHECK(core->stat(mount,"/sparse",&entry)==IFS_FS_OK && entry.size_bytes==1048584);
+    CHECK(core->read(mount,"/sparse",1048576,got,8)==IFS_FS_OK &&
+          !got[0] && !got[1] && !got[2] && !memcmp(got+3,patch,sizeof(patch)));
     CHECK(core->stat(mount,"/payload",&entry)==IFS_FS_NOT_FOUND);
     CHECK(core->stat(mount,"/file-23",&entry)==IFS_FS_NOT_FOUND);
     CHECK(core->unmount(mount)==IFS_FS_OK);
