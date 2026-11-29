@@ -255,12 +255,17 @@ static int allocate_open(Mount *m,const char *path,uint32_t flags,uint32_t direc
     state->next=m->handles;m->handles=state;*out=(void *)state->token;
     unlock_mounts();return IFS_FS_OK;
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static int open_mutating(void *,const char *,uint32_t,void **);
+#endif
 static int open_file(void *volume,const char *path,uint32_t flags,void **out)
 {
     if(!out || !ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
     *out=NULL;
     uint32_t allowed=IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW;
 #ifndef IFS_BTRFS_FIRMWARE
+    if(flags&(IFS_FS_OPEN_CREATE|IFS_FS_OPEN_TRUNCATE))
+        return open_mutating(volume,path,flags,out);
     allowed|=IFS_FS_OPEN_WRITE;
 #endif
     if(flags&~allowed)return IFS_FS_UNSUPPORTED;
@@ -826,6 +831,62 @@ static int remove_entry(void *volume,const char *path)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_remove(m->reader,path)) : rc;
+}
+/* Resolve the parent separately so exclusive creation observes a final
+ * symlink itself, even when that link's target does not exist. */
+static int open_mutating(void *volume,const char *path,uint32_t flags,void **out)
+{
+    if(!path || *path!='/')return IFS_FS_INVALID;
+    const char *base=path;
+    for(const char *p=path;*p;++p)if(*p=='/')base=p+1;
+    size_t length=strlen(base),prefix=(size_t)(base-path);
+    if(!length || length>255 || (length==1 && *base=='.') ||
+       (length==2 && !memcmp(base,"..",2)))return IFS_FS_INVALID;
+    if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))return IFS_FS_BUSY;
+    int rc;
+    Mount *m=begin_mutation(volume,&rc);
+    if(!m) {atomic_flag_clear_explicit(&format_gate,memory_order_release);return rc;}
+    char *parent=NULL,*resolved=NULL,*candidate=NULL,*target=NULL;
+    uint64_t size;
+    if((m->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
+       !(m->host.capabilities&IFS_FS_HOST_EXCLUSIVE) || !(m->host.capabilities&IFS_FS_HOST_DURABLE)) {
+        rc=IFS_FS_ACCESS;goto done;
+    }
+    parent=m->host.allocate(m->host.context,prefix+1);
+    if(!parent){rc=IFS_FS_NO_MEMORY;goto done;}
+    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
+    bool nofollow=(flags&IFS_FS_OPEN_NOFOLLOW)!=0;
+    rc=btrfs_reader_open_path(m->reader,parent,nofollow,true,&resolved,&size);
+    if(rc!=IFS_FS_OK)goto done;
+    size_t used=strlen(resolved);
+    if(used>SIZE_MAX-length-2){rc=IFS_FS_NO_SPACE;goto done;}
+    candidate=m->host.allocate(m->host.context,used+length+2);
+    if(!candidate){rc=IFS_FS_NO_MEMORY;goto done;}
+    memcpy(candidate,resolved,used);
+    if(used!=1)candidate[used++]='/';
+    memcpy(candidate+used,base,length+1);
+    char name[256];
+    IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),.name=name,.name_capacity=sizeof(name)};
+    rc=btrfs_reader_stat(m->reader,candidate,&entry);
+    bool create=rc==IFS_FS_NOT_FOUND && (flags&IFS_FS_OPEN_CREATE);
+    if(!create && rc!=IFS_FS_OK)goto done;
+    if(!create && (flags&IFS_FS_OPEN_EXCLUSIVE)){rc=IFS_FS_EXISTS;goto done;}
+    if(create) { target=candidate;candidate=NULL;size=0; }
+    else {
+        rc=btrfs_reader_open_path(m->reader,candidate,nofollow,false,&target,&size);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    rc=allocate_open(m,target,flags,0,size,out);
+    if(rc!=IFS_FS_OK)goto done;
+    if(create)rc=btrfs_reader_create(m->reader,target,IFS_FS_ENTRY_FILE,NULL);
+    else if(flags&IFS_FS_OPEN_TRUNCATE)rc=btrfs_reader_change_data(m->reader,target,0,NULL,0,true);
+    if(rc!=IFS_FS_OK){close_file(volume,*out);*out=NULL;}
+done:
+    if(parent)m->host.release(m->host.context,parent);
+    if(resolved)m->host.release(m->host.context,resolved);
+    if(candidate)m->host.release(m->host.context,candidate);
+    if(target)m->host.release(m->host.context,target);
+    return finish_tree_change(m,rc);
 }
 static int change_open_data(void *volume,void *file,uint64_t offset,const void *data,
                             uint32_t bytes,bool truncate)
