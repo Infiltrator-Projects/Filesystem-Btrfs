@@ -265,10 +265,15 @@ static int tx_publish(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
-int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type)
+int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type,const char *target)
 {
     if(!r || !path || *path!='/')return IFS_FS_INVALID;
-    if(type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
+    size_t target_bytes=target?strlen(target):0;
+    if(type==IFS_FS_ENTRY_LINK) {
+        if(!target_bytes || target_bytes>=4096 || target_bytes>r->node-147u)
+            return IFS_FS_INVALID;
+    } else if(target || (type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY))
+        return IFS_FS_UNSUPPORTED;
     const char *base=path;
     for(const char *c=path;*c;++c)if(*c=='/')base=c+1;
     size_t n=strlen(base),prefix=(size_t)(base-path);
@@ -312,12 +317,19 @@ int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type)
     infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,tx.generation);
     infiltratr_store_le32(v+40,1);infiltratr_store_le32(v+44,dir.inode.uid);
     infiltratr_store_le32(v+48,dir.inode.gid);
-    infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_DIRECTORY?
+    infiltratr_store_le64(v+16,target_bytes);infiltratr_store_le64(v+24,target_bytes);
+    infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
         (0040755u|(dir.inode.mode&02000u)):0100644u);
     infiltratr_store_le64(v+72,1);
     for(unsigned i=0;i<4;++i) {
         infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
         infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+    }
+    if(target) {
+        rc=tx_insert(&tx,TX_FILE,(Key){id,EXTENT_DATA,0},21+(uint32_t)target_bytes,&v);
+        if(rc!=IFS_FS_OK)goto done;
+        infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,target_bytes);
+        memcpy(v+21,target,target_bytes);
     }
     rc=tx_insert(&tx,TX_FILE,(Key){id,12,dir.id},10+(uint32_t)n,&v);
     if(rc!=IFS_FS_OK)goto done;
@@ -329,7 +341,7 @@ int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type)
         if(rc!=IFS_FS_OK)goto done;
         infiltratr_store_le64(v,id);v[8]=INODE_ITEM;
         infiltratr_store_le64(v+17,tx.generation);infiltratr_store_le16(v+27,(uint16_t)n);
-        v[29]=type==IFS_FS_ENTRY_DIRECTORY?2:1;
+        v[29]=type==IFS_FS_ENTRY_LINK?7:type==IFS_FS_ENTRY_DIRECTORY?2:1;
         memcpy(v+30,base,n);
     }
     v=tx_find(leaf,(Key){dir.id,INODE_ITEM,0},&size);

@@ -350,10 +350,20 @@ static int get_acl(void *handle,const char *path,void *data,uint32_t capacity,ui
     return m?finished(m,btrfs_reader_get_acl(m->reader,path,data,capacity,bytes)):
         IFS_FS_INVALID;
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static int create_symlink(void *,const char *,const char *);
+#endif
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
              IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|
-             IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL},
+             IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL
+#ifndef IFS_BTRFS_FIRMWARE
+             |IFS_FS_META_SYMLINK
+#endif
+    },
+#ifndef IFS_BTRFS_FIRMWARE
+    .symlink=create_symlink,
+#endif
     .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr,.get_acl=get_acl
 };
 #ifndef IFS_BTRFS_FIRMWARE
@@ -778,7 +788,12 @@ static int finish_tree_change(Mount *m,int rc)
 static int create_entry(void *volume,const char *path,uint32_t type)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
-    return m ? finish_tree_change(m,btrfs_reader_create(m->reader,path,type)) : rc;
+    return m ? finish_tree_change(m,btrfs_reader_create(m->reader,path,type,NULL)) : rc;
+}
+static int create_symlink(void *volume,const char *path,const char *target)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_create(m->reader,path,IFS_FS_ENTRY_LINK,target)) : rc;
 }
 static int write_file(void *volume,const char *path,uint64_t offset,const void *data,uint32_t bytes)
 {
