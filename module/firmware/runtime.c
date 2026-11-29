@@ -33,3 +33,11 @@ int memcmp(const void *left, const void *right, size_t n)
             return (int)a[i] - (int)b[i];
     return 0;
 }
+
+size_t strlen(const char *text)
+{
+    const char *end = text;
+    while (*end)
+        ++end;
+    return (size_t)(end - text);
+}
