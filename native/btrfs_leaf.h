@@ -53,4 +53,19 @@ static inline int btrfs_leaf_insert(uint8_t *block,uint32_t node,uint64_t object
     memset(*payload,0,bytes);
     return IFS_FS_OK;
 }
+static inline void btrfs_leaf_remove(uint8_t *block,uint32_t index)
+{
+    uint32_t count=infiltratr_load_le32(block+96);
+    uint8_t *slots=block+101,*slot=slots+25*index;
+    uint32_t bottom=infiltratr_load_le32(slots+25*(count-1)+17);
+    uint32_t off=infiltratr_load_le32(slot+17), bytes=infiltratr_load_le32(slot+21);
+    memmove(slots+bottom+bytes,slots+bottom,off-bottom);
+    memmove(slot,slot+25,25*(count-index-1));
+    for(uint32_t i=index;i<count-1;++i) {
+        uint8_t *pos=slots+25*i+17;
+        infiltratr_store_le32(pos,infiltratr_load_le32(pos)+bytes);
+    }
+    memset(slots+25*(count-1),0,25);
+    infiltratr_store_le32(block+96,count-1);
+}
 #endif

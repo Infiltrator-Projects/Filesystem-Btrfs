@@ -98,6 +98,14 @@ static int mount_volume_impl(const IfsFsHostRuntimeV2 *h, void **handle, IfsFsVo
     if (rc != IFS_FS_OK)
         return rc;
     lock_mounts();
+    for(unsigned i=0;i<IFS_FS_RO_MAX_SESSIONS_V2;++i) {
+        Mount *other=&mounts[i];
+        if(other->reader && (!(h->capabilities & IFS_FS_HOST_READ_ONLY) ||
+           !(other->host.capabilities & IFS_FS_HOST_READ_ONLY)) &&
+           btrfs_reader_same_device(reader,other->reader)) {
+            unlock_mounts();btrfs_reader_close(reader);return IFS_FS_BUSY;
+        }
+    }
     for (unsigned i = 0; i < IFS_FS_RO_MAX_SESSIONS_V2 && next_token != UINTPTR_MAX; ++i) {
         if (mounts[i].reader)
             continue;
@@ -154,7 +162,7 @@ static Mount *acquire(void *handle)
 {
     lock_mounts();
     Mount *m = find_mount(handle);
-    if (m && !m->mutation && m->active != UINT_MAX)
+    if (m && !m->mutation && !btrfs_reader_stale(m->reader) && m->active != UINT_MAX)
         ++m->active;
     else
         m = NULL;
@@ -165,7 +173,7 @@ static Mount *begin_mutation(void *handle,int *status)
 {
     lock_mounts();Mount *m=find_mount(handle);
     if(!m){*status=IFS_FS_INVALID;}
-    else if(m->active || m->mutation){*status=IFS_FS_BUSY;m=NULL;}
+    else if(m->active || m->mutation || btrfs_reader_stale(m->reader)){*status=IFS_FS_BUSY;m=NULL;}
     else {m->mutation=1u;m->active=1u;*status=IFS_FS_OK;}
     unlock_mounts();return m;
 }
@@ -210,7 +218,7 @@ static OpenHandle *acquire_open(void *volume,void *token,uint32_t directory,Moun
 {
     lock_mounts();
     Mount *m=find_mount(volume);OpenHandle *state=m?find_open(m,token,directory):NULL;
-    if(!state || state->active || m->mutation || m->active==UINT_MAX)state=NULL;
+    if(!state || state->active || m->mutation || btrfs_reader_stale(m->reader) || m->active==UINT_MAX)state=NULL;
     else {state->active=1u;++m->active;}
     unlock_mounts();*owner=state?m:NULL;return state;
 }
@@ -270,7 +278,7 @@ static int open_directory(void *volume,const char *path,void **out)
     char *target=NULL; uint64_t size;
     int rc=btrfs_reader_open_path(m->reader,path,false,true,&target,&size);
     if(rc==IFS_FS_OK) {
-        rc=allocate_open(m,target,IFS_FS_OPEN_READ,1u,0u,size,out);
+        rc=allocate_open(m,target,IFS_FS_OPEN_READ,1u,size,out);
         m->host.release(m->host.context,target);
     }
     return finished(m,rc);
@@ -746,16 +754,40 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .map=map_file
 };
 #endif
+#ifndef IFS_BTRFS_FIRMWARE
+static int create_entry(void *volume,const char *path,uint32_t type)
+{
+    if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire))
+        return IFS_FS_BUSY;
+    int rc;
+    Mount *m=begin_mutation(volume,&rc);
+    if(m) {
+        lock_mounts();bool open=m->handles!=NULL;unlock_mounts();
+        rc=open ? IFS_FS_BUSY : btrfs_reader_create(m->reader,path,type);
+        rc=finish_mutation(m,rc);
+    }
+    atomic_flag_clear_explicit(&format_gate,memory_order_release);
+    return rc;
+}
+#endif
 static const IfsFsCoreOpsV2 core = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2), IFS_FS_GROUP_CORE, 0u,
                IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT | IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
-                   IFS_FS_CORE_READ},
+                   IFS_FS_CORE_READ
+#ifndef IFS_BTRFS_FIRMWARE
+                   | IFS_FS_CORE_CREATE
+#endif
+    },
     .probe = probe,
     .mount = mount_volume,
     .unmount = unmount_volume,
     .stat = stat_file,
     .directory_entry = list_directory,
-    .read = read_file};
+    .read = read_file,
+#ifndef IFS_BTRFS_FIRMWARE
+    .create = create_entry,
+#endif
+};
 static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
 {
     if (lo > IFS_FS_GROUP_ABI_V2 || hi < IFS_FS_GROUP_ABI_V2)

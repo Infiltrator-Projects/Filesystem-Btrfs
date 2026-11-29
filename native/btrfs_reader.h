@@ -11,6 +11,10 @@ uint32_t btrfs_name_hash(const uint8_t *name, size_t length);
 unsigned btrfs_digest_size(unsigned type);
 bool btrfs_digest_matches(unsigned type, const uint8_t *expected,
                           const uint8_t *data, size_t bytes);
+void btrfs_block_digest(unsigned type,uint8_t *block,size_t bytes);
+bool btrfs_reader_stale(const BtrfsReader *);
+bool btrfs_reader_same_device(const BtrfsReader *,const BtrfsReader *);
+int btrfs_reader_create(BtrfsReader *,const char *,uint32_t);
 void btrfs_seal_super(unsigned type, uint8_t *block);
 int btrfs_reader_trim(BtrfsReader *,uint64_t,uint64_t);
 int btrfs_reader_allocation(BtrfsReader *,uint64_t,IfsFsAllocationRangeV2 *,uint32_t,uint32_t *);

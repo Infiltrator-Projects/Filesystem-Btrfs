@@ -1,0 +1,332 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copy-on-write transactions for private leaf roots in a mixed block group.
+ * All edits are made to heap copies. Allocate replacement blocks from the
+ * committed allocation trees, flush their contents, then publish the roots.
+ */
+#include "btrfs_leaf.h"
+enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_COUNT };
+typedef struct {
+    BtrfsReader *r;
+    Tree old[TX_COUNT];
+    uint8_t *leaf[TX_COUNT], *super;
+    const Mapping *chunk;
+    uint64_t fresh, generation, now;
+} BtrfsTransaction;
+
+static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
+{
+    uint32_t i=btrfs_slot_index(leaf,key.id,key.type,key.offset);
+    if(i==le32(leaf+96))return NULL;
+    uint8_t *slot=leaf+101+25*i;
+    if(btrfs_slot_order(slot,key.id,key.type,key.offset))return NULL;
+    *size=le32(slot+21);
+    return leaf+101+le32(slot+17);
+}
+static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
+{
+    return btrfs_leaf_insert(tx->leaf[tree],tx->r->node,key.id,key.type,key.offset,size,out);
+}
+static void tx_close(BtrfsTransaction *tx)
+{
+    for(unsigned i=0;i<TX_COUNT;++i)release(tx->r,tx->leaf[i]);
+    release(tx->r,tx->super);
+}
+static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
+{
+    tx->r=r;
+    if((r->host.capabilities & IFS_FS_HOST_READ_ONLY) ||
+       !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
+       !(r->host.capabilities & IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
+    if(!r->host.realtime_ns || !r->free_space.logical || r->block_groups.logical ||
+       r->files.owner!=5 || r->generation==UINT64_MAX)return IFS_FS_UNSUPPORTED;
+    tx->now=r->host.realtime_ns(r->host.context);
+    tx->generation=r->generation+1;
+    tx->super=allocate(r,4096);
+    if(!tx->super)return IFS_FS_NO_MEMORY;
+    int rc=ifs_fs_host_read_bytes_v2(&r->host,65536,tx->super,4096);
+    if(rc!=IFS_FS_OK)return rc;
+    if(!mounted_super(r,tx->super,65536))return IFS_FS_BUSY;
+    if(!(le64(tx->super+188)&256) || (le64(tx->super+188)&~UINT64_C(0x77f)))
+        return IFS_FS_UNSUPPORTED;
+    uint64_t errors;
+    rc=btrfs_reader_check_superblocks(r,&errors);
+    if(rc!=IFS_FS_OK || errors)return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
+    rc=verify_device_allocations(r);
+    if(rc!=IFS_FS_OK)return rc;
+    Root extent;
+    rc=lookup_root(r,2,&extent);
+    if(rc!=IFS_FS_OK)return rc;
+    tx->old[TX_ROOT]=r->roots; tx->old[TX_EXTENT]=extent.tree;
+    tx->old[TX_FILE]=r->files; tx->old[TX_FREE]=r->free_space;
+    for(unsigned i=0;i<TX_COUNT;++i) {
+        if(tx->old[i].level)return IFS_FS_UNSUPPORTED;
+        uint32_t n;
+        rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    uint8_t *roots=tx->leaf[TX_ROOT];
+    for(unsigned i=0;i<le32(roots+96);++i) {
+        Key k=disk_key(roots+101+25*i);
+        if(k.type!=ROOT_ITEM)continue;
+        /* Quotas, relocation in progress and shared subvolumes require
+         * extra transaction participants. Decline before reserving space. */
+        if(k.id!=2 && k.id!=4 && k.id!=5 && k.id!=7 && k.id!=9 && k.id!=10 &&
+           k.id!=UINT64_MAX-8)return IFS_FS_UNSUPPORTED;
+    }
+    for(size_t i=0;i<r->mappings;++i) {
+        const Mapping *m=&r->map[i];
+        if(m->flags!=5 || m->stripes!=1 || m->logical<65536 ||
+           m->physical[0]<(UINT64_C(1)<<20))continue;
+        bool contains=true;
+        for(unsigned j=0;j<TX_COUNT;++j) {
+            uint64_t at=tx->old[j].logical;
+            if(at<m->logical || at-m->logical>=m->length ||
+               r->node>m->length-(at-m->logical))contains=false;
+        }
+        const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
+        for(unsigned j=0;j<2;++j)
+            if(m->physical[0]<mirrors[j]+65536 && mirrors[j]<m->physical[0]+m->length)
+                contains=false;
+        if(contains) { tx->chunk=m; break; }
+    }
+    if(!tx->chunk)return IFS_FS_UNSUPPORTED;
+    uint32_t bytes;
+    uint8_t *item=tx_find(roots,(Key){5,ROOT_ITEM,0},&bytes);
+    if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
+    if(le64(item+208)&1)return IFS_FS_ACCESS;
+    uint8_t *info=tx_find(tx->leaf[TX_FREE],(Key){tx->chunk->logical,198,tx->chunk->length},&bytes);
+    if(!info || bytes!=8 || le32(info+4))return IFS_FS_UNSUPPORTED;
+    uint64_t cursor=tx->chunk->physical[0],end=cursor+tx->chunk->length;
+    while(cursor<end) {
+        IfsFsAllocationRangeV2 spans[16];
+        uint32_t count;
+        rc=btrfs_reader_allocation(r,cursor,spans,16,&count);
+        if(rc!=IFS_FS_OK)return rc;
+        if(!count)return IFS_FS_CORRUPT;
+        for(unsigned i=0;i<count;++i) {
+            cursor=spans[i].physical_offset+spans[i].length;
+            if(!tx->fresh && spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=TX_COUNT*(uint64_t)r->node) {
+                tx->fresh=tx->chunk->logical+(spans[i].physical_offset-tx->chunk->physical[0]);
+            }
+        }
+    }
+    return tx->fresh ? IFS_FS_OK : IFS_FS_NO_SPACE;
+}
+
+static int tx_move_roots(BtrfsTransaction *tx)
+{
+    BtrfsReader *r=tx->r;
+    for(unsigned i=0;i<TX_COUNT;++i) {
+        uint64_t at=tx->fresh+i*(uint64_t)r->node;
+        Tree old=tx->old[i];
+        uint32_t size;
+        Key key={old.logical,169,0};
+        uint8_t *ref=tx_find(tx->leaf[TX_EXTENT],key,&size);
+        if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=old.generation ||
+           le64(ref+16)!=2 || ref[24]!=176 || le64(ref+25)!=old.owner ||
+           le64(tx->leaf[i]+88)!=old.owner)return IFS_FS_UNSUPPORTED;
+        uint32_t index=btrfs_slot_index(tx->leaf[TX_EXTENT],key.id,key.type,key.offset);
+        btrfs_leaf_remove(tx->leaf[TX_EXTENT],index);
+        int rc=tx_insert(tx,TX_EXTENT,(Key){at,169,0},33,&ref);
+        if(rc!=IFS_FS_OK)return rc;
+        infiltratr_store_le64(ref,1); infiltratr_store_le64(ref+8,tx->generation);
+        infiltratr_store_le64(ref+16,2);ref[24]=176;infiltratr_store_le64(ref+25,old.owner);
+        if(i!=TX_ROOT) {
+            uint8_t *item=tx_find(tx->leaf[TX_ROOT],(Key){old.owner,ROOT_ITEM,0},&size);
+            if(!item || size<439 || le64(item+176)!=old.logical)return IFS_FS_CORRUPT;
+            infiltratr_store_le64(item+160,tx->generation);
+            infiltratr_store_le64(item+239,tx->generation);
+            infiltratr_store_le64(item+176,at);
+            if(i==TX_FILE) {
+                infiltratr_store_le64(item+295,tx->generation);
+                infiltratr_store_le64(item+327,tx->now/1000000000);
+                infiltratr_store_le32(item+335,(uint32_t)(tx->now%1000000000));
+            }
+        }
+        infiltratr_store_le64(tx->leaf[i]+48,at);
+        infiltratr_store_le64(tx->leaf[i]+80,tx->generation);
+    }
+    return IFS_FS_OK;
+}
+
+/* Rebuild only this group's extent-form free-space runs from its complete
+ * edited allocation leaf. Ownership and used-byte totals do not change when
+ * replacing an equal number of private metadata leaves. */
+static int tx_free_runs(BtrfsTransaction *tx)
+{
+    uint8_t *free_leaf=tx->leaf[TX_FREE],*extents=tx->leaf[TX_EXTENT];
+    uint64_t start=tx->chunk->logical,end=start+tx->chunk->length,cursor=start;
+    for(unsigned i=le32(free_leaf+96);i>0;--i) {
+        Key k=disk_key(free_leaf+101+25*(i-1));
+        if(k.id<start || k.id>=end || k.type==198)continue;
+        if(k.type!=199)return IFS_FS_CORRUPT;
+        btrfs_leaf_remove(free_leaf,i-1);
+    }
+    uint32_t runs=0;
+    for(unsigned i=0;i<=le32(extents+96);++i) {
+        uint64_t next=end,length=0;
+        if(i<le32(extents+96)) {
+            Key k=disk_key(extents+101+25*i);
+            if(k.id<start || k.id>=end || (k.type!=168 && k.type!=169))continue;
+            next=k.id;length=k.type==169?tx->r->node:k.offset;
+        }
+        if(next<cursor || length>end-next)return IFS_FS_CORRUPT;
+        if(next>cursor) {
+            uint8_t *empty;
+            int rc=tx_insert(tx,TX_FREE,(Key){cursor,199,next-cursor},0,&empty);
+            if(rc!=IFS_FS_OK)return rc;
+            ++runs;
+        }
+        cursor=next+length;
+    }
+    uint32_t size;
+    uint8_t *info=tx_find(free_leaf,(Key){start,198,tx->chunk->length},&size);
+    if(!info || size!=8)return IFS_FS_CORRUPT;
+    infiltratr_store_le32(info,runs);
+    return IFS_FS_OK;
+}
+
+static int tx_publish(BtrfsTransaction *tx)
+{
+    BtrfsReader *r=tx->r;
+    int rc=tx_move_roots(tx);
+    if(rc==IFS_FS_OK)rc=tx_free_runs(tx);
+    if(rc!=IFS_FS_OK)return rc;
+    for(unsigned i=0;i<TX_COUNT;++i) {
+        uint64_t physical=tx->chunk->physical[0]+(le64(tx->leaf[i]+48)-tx->chunk->logical);
+        btrfs_block_digest(r->checksum_type,tx->leaf[i],r->node);
+        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->leaf[i],r->node);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+    uint8_t *super=tx->super;
+    infiltratr_store_le64(super+72,tx->generation);
+    infiltratr_store_le64(super+80,tx->fresh);
+    if(le64(super+563)==r->generation)infiltratr_store_le64(super+563,tx->generation);
+    /* Rotate past the previous backup set while retaining prior entries.
+     * Read unchanged root identities from the original, verified roots. */
+    unsigned next=0;
+    for(unsigned i=0;i<4;++i)
+        if(le64(super+2859+168*i+8)==r->generation)next=(i+1)%4;
+    uint8_t *backup=super+2859+168*next;
+    memset(backup,0,168);
+    const uint64_t owners[]={1,3,2,5,4,7};
+    for(unsigned i=0;i<6;++i) {
+        uint64_t address,generation;
+        unsigned level=0;
+        if(i==0) { address=tx->fresh; generation=tx->generation; }
+        else if(i==1) { address=le64(super+88);generation=le64(super+164);level=super[199]; }
+        else {
+            uint32_t size;
+            uint8_t *item=tx_find(tx->leaf[TX_ROOT],(Key){owners[i],ROOT_ITEM,0},&size);
+            if(!item || size<239)return IFS_FS_CORRUPT;
+            address=le64(item+176);generation=le64(item+160);level=item[238];
+        }
+        infiltratr_store_le64(backup+i*16,address);
+        infiltratr_store_le64(backup+i*16+8,generation);
+        backup[152+i]=(uint8_t)level;
+    }
+    infiltratr_store_le64(backup+96,r->total);infiltratr_store_le64(backup+104,r->used);
+    infiltratr_store_le64(backup+112,1);
+    const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
+    /* Once publication starts an I/O error can leave the newer generation
+     * on disk. Fence this mount until remount resolves which copy survived. */
+    r->stale=true;
+    for(unsigned i=3;i>0;--i) {
+        uint64_t at=mirrors[i-1];
+        if(at>r->device_bytes || 4096>r->device_bytes-at)continue;
+        infiltratr_store_le64(super+48,at); btrfs_seal_super(r->checksum_type,super);
+        rc=ifs_fs_host_write_bytes_v2(&r->host,at,super,4096);
+        if(rc!=IFS_FS_OK)return rc;
+        if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+    }
+    r->generation=tx->generation;
+    r->roots=(Tree){tx->fresh,tx->generation,1,0};
+    r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,5,0};
+    r->free_space=(Tree){tx->fresh+TX_FREE*(uint64_t)r->node,tx->generation,10,0};
+    r->stale=false;
+    return IFS_FS_OK;
+}
+
+int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type)
+{
+    if(!r || !path || *path!='/')return IFS_FS_INVALID;
+    if(type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY)return IFS_FS_UNSUPPORTED;
+    const char *base=path;
+    for(const char *c=path;*c;++c)if(*c=='/')base=c+1;
+    size_t n=strlen(base),prefix=(size_t)(base-path);
+    if(!n || n>255 || (n==1 && *base=='.') || (n==2 && !memcmp(base,"..",2)))
+        return IFS_FS_INVALID;
+    char *parent=allocate(r,prefix+1);
+    if(!parent)return IFS_FS_NO_MEMORY;
+    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
+    File dir; const char *name;size_t length;
+    int rc=resolve(r,parent,&dir,&name,&length);
+    release(r,parent);
+    if(rc!=IFS_FS_OK)return rc;
+    if((dir.inode.mode & 0170000u)!=0040000u)return IFS_FS_INVALID;
+    if(dir.subvolume_stub || dir.tree.owner!=5 || dir.inode.flags)return IFS_FS_UNSUPPORTED;
+    DirectorySearch existing={.match=base,.length=(uint32_t)n};
+    rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&existing);
+    if(rc!=IFS_FS_OK || existing.found)return rc!=IFS_FS_OK?rc:IFS_FS_EXISTS;
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE], *v;
+    uint64_t id=256,index=2;
+    for(unsigned i=0;i<le32(leaf+96);++i) {
+        Key k=disk_key(leaf+101+25*i);
+        if(k.id>=256 && k.id<=UINT64_MAX-255 && k.id>id)id=k.id;
+        if(k.id==dir.id && k.type==DIR_INDEX && k.offset>=index) {
+            if(k.offset==UINT64_MAX){rc=IFS_FS_NO_SPACE;goto done;}
+            index=k.offset+1;
+        }
+        /* Inherited ACLs and security policies need their own metadata
+         * items in the same transaction. Preserve them on such parents. */
+        if(k.id==dir.id && k.type==XATTR_ITEM){rc=IFS_FS_UNSUPPORTED;goto done;}
+    }
+    if(id>=UINT64_MAX-255){rc=IFS_FS_NO_SPACE;goto done;}
+    ++id;
+    Key dirkey={dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,n)};
+    uint32_t size;
+    if(tx_find(leaf,dirkey,&size)){rc=IFS_FS_UNSUPPORTED;goto done;}
+    rc=tx_insert(&tx,TX_FILE,(Key){id,INODE_ITEM,0},160,&v);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,tx.generation);
+    infiltratr_store_le32(v+40,1);infiltratr_store_le32(v+44,dir.inode.uid);
+    infiltratr_store_le32(v+48,dir.inode.gid);
+    infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_DIRECTORY?
+        (0040755u|(dir.inode.mode&02000u)):0100644u);
+    infiltratr_store_le64(v+72,1);
+    for(unsigned i=0;i<4;++i) {
+        infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
+        infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+    }
+    rc=tx_insert(&tx,TX_FILE,(Key){id,12,dir.id},10+(uint32_t)n,&v);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(v,index);infiltratr_store_le16(v+8,(uint16_t)n);
+    memcpy(v+10,base,n);
+    Key keys[]={dirkey,{dir.id,DIR_INDEX,index}};
+    for(unsigned i=0;i<2;++i) {
+        rc=tx_insert(&tx,TX_FILE,keys[i],30+(uint32_t)n,&v);
+        if(rc!=IFS_FS_OK)goto done;
+        infiltratr_store_le64(v,id);v[8]=INODE_ITEM;
+        infiltratr_store_le64(v+17,tx.generation);infiltratr_store_le16(v+27,(uint16_t)n);
+        v[29]=type==IFS_FS_ENTRY_DIRECTORY?2:1;
+        memcpy(v+30,base,n);
+    }
+    v=tx_find(leaf,(Key){dir.id,INODE_ITEM,0},&size);
+    if(!v || size!=160 || le64(v+16)>UINT64_MAX-2*n || le64(v+72)==UINT64_MAX) {
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    infiltratr_store_le64(v+16,le64(v+16)+2*n);infiltratr_store_le64(v+8,tx.generation);
+    infiltratr_store_le64(v+72,le64(v+72)+1);
+    for(unsigned i=1;i<=2;++i) {
+        infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
+        infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+    }
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}

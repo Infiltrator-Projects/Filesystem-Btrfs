@@ -111,8 +111,13 @@ bool btrfs_digest_matches(unsigned type, const uint8_t *expected,
     return !memcmp(computed, expected, width);
 }
 
-void btrfs_seal_super(unsigned type, uint8_t *block)
+void btrfs_block_digest(unsigned type, uint8_t *block, size_t bytes)
 {
     memset(block, 0, 32);
-    btrfs_digest(type, block + 32, 4096 - 32, block);
+    btrfs_digest(type, block + 32, bytes - 32, block);
+}
+
+void btrfs_seal_super(unsigned type, uint8_t *block)
+{
+    btrfs_block_digest(type,block,4096);
 }

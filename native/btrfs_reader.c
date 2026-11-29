@@ -53,7 +53,7 @@ struct BtrfsReader {
     Tree roots, files, checksums, block_groups, free_space;
     Mapping *map;
     size_t mappings, capacity;
-    bool implicit_holes;
+    bool implicit_holes, stale;
 };
 typedef int (*Visitor)(BtrfsReader *, Key, const uint8_t *, uint32_t, void *);
 
@@ -1875,3 +1875,12 @@ void btrfs_reader_close(BtrfsReader *r)
     release(r, r->map);
     release(r, r);
 }
+
+bool btrfs_reader_stale(const BtrfsReader *r) { return r->stale; }
+bool btrfs_reader_same_device(const BtrfsReader *a,const BtrfsReader *b)
+{
+    return !memcmp(a->fsid,b->fsid,16) && !memcmp(a->device_uuid,b->device_uuid,16);
+}
+#ifndef IFS_BTRFS_FIRMWARE
+#include "btrfs_transaction.h"
+#endif
