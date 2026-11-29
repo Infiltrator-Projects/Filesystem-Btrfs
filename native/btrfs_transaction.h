@@ -1050,7 +1050,7 @@ static uint64_t tx_ref_hash(const uint8_t *ref)
     return (high<<31)^(uint32_t)~btrfs_crc32c(ref+8,16);
 }
 static int tx_share_extent(BtrfsTransaction *tx,Key file,const uint8_t *p,uint32_t length,
-                           uint64_t snapshot)
+                           uint64_t source_root,uint64_t destination_root)
 {
     if(length<21)return IFS_FS_CORRUPT;
     if(!p[20])return IFS_FS_OK;
@@ -1062,7 +1062,7 @@ static int tx_share_extent(BtrfsTransaction *tx,Key file,const uint8_t *p,uint32
     uint8_t *leaf=tx->leaf[TX_EXTENT],*refs=tx_find(leaf,key,&size);
     if(!refs || size<53 || (size-24)%29 || le64(refs+16)!=1)return IFS_FS_UNSUPPORTED;
     uint8_t added[29]={178};
-    infiltratr_store_le64(added+1,snapshot);infiltratr_store_le64(added+9,file.id);
+    infiltratr_store_le64(added+1,destination_root);infiltratr_store_le64(added+9,file.id);
     infiltratr_store_le64(added+17,file.offset-le64(p+37));infiltratr_store_le32(added+25,1);
     uint64_t hash=tx_ref_hash(added+1),count=0;
     uint32_t insert=size,match=0;
@@ -1072,7 +1072,7 @@ static int tx_share_extent(BtrfsTransaction *tx,Key file,const uint8_t *p,uint32
         count+=le32(refs+pos+25);
         if(insert==size && tx_ref_hash(refs+pos+1)<hash)insert=pos;
         if(!memcmp(refs+pos+1,added+1,24))match=pos;
-        if(le64(refs+pos+1)==5 && !memcmp(refs+pos+9,added+9,16))source=true;
+        if(le64(refs+pos+1)==source_root && !memcmp(refs+pos+9,added+9,16))source=true;
     }
     if(!source || count!=le64(refs))return IFS_FS_UNSUPPORTED;
     if(match) {
@@ -1126,7 +1126,7 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
         uint8_t *slot=file+101+25*i;
         Key k=disk_key(slot);
         if(k.type==EXTENT_DATA) {
-            rc=tx_share_extent(&tx,k,file+101+le32(slot+17),le32(slot+21),id);
+            rc=tx_share_extent(&tx,k,file+101+le32(slot+17),le32(slot+21),5,id);
             if(rc!=IFS_FS_OK)goto done;
         }
         if(k.id==r->root_inode && k.type==DIR_INDEX && k.offset>=sequence) {
@@ -1402,4 +1402,89 @@ int btrfs_reader_verify_plan(BtrfsReader *r,const BtrfsPlan *plan)
             return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
     }
     return IFS_FS_OK;
+}
+
+/* Restore the live top-level tree from a read-only snapshot. Preserve its
+ * directory attachment and root identity. File data stays shared until a
+ * later file mutation replaces its reference in a separate transaction. */
+int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
+{
+    if(!r || flags || id<256 || id>UINT64_MAX-255)return IFS_FS_INVALID;
+    BtrfsTransaction tx={0};
+    int rc=tx_open(&tx,r,0,true);
+    uint8_t *restored=NULL;
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *roots=tx.leaf[TX_ROOT],*live=tx.leaf[TX_FILE];
+    Root snap;
+    rc=lookup_root(r,id,&snap);
+    if(rc!=IFS_FS_OK)goto done;
+    if(snap.tree.level || snap.directory!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint32_t index=btrfs_slot_index(roots,id,ROOT_ITEM,0),size;
+    if(index==le32(roots+96)){rc=IFS_FS_NOT_FOUND;goto done;}
+    Key rootkey=disk_key(roots+101+25*index);
+    uint8_t *item=tx_find(roots,rootkey,&size);
+    uint8_t *source=tx_find(roots,(Key){5,ROOT_ITEM,0},&index);
+    if(rootkey.id!=id || rootkey.type!=ROOT_ITEM || !item || !source || size!=439 ||
+       index!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
+       le64(item+160)!=le64(item+239) || memcmp(item+263,source+247,16)) {
+        rc=IFS_FS_UNSUPPORTED;goto done;
+    }
+    /* Other live child roots may be attached inside directories that this
+     * operation would replace. Leave those layouts to a multi-root revert. */
+    for(uint32_t i=0;i<le32(roots+96);++i) {
+        Key k=disk_key(roots+101+25*i);
+        if(k.id==5 && k.type==156 && k.offset!=id){rc=IFS_FS_UNSUPPORTED;goto done;}
+    }
+    Key back={id,ROOT_BACKREF,5};
+    uint8_t *link=tx_find(roots,back,&size);
+    if(!link || size<19 || size>273 || le16(link+16)!=size-18 ||
+       le64(link)!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint32_t n=size-18;
+    char name[256];memcpy(name,link+18,n);name[n]=0;
+    uint64_t sequence=le64(link+8);
+    uint32_t count;
+    rc=load_node(r,snap.tree,NULL,NULL,&restored,&count);
+    if(rc!=IFS_FS_OK)goto done;
+    DirectorySearch collision={.match=name,.length=n};
+    for(uint32_t i=0;i<count;++i) {
+        uint8_t *slot=restored+101+25*i;
+        Key k=disk_key(slot);
+        uint8_t *data=restored+101+le32(slot+17);
+        if(k.id==r->root_inode && k.type==DIR_INDEX) {
+            rc=dir_item(r,k,data,le32(slot+21),&collision);
+            if(rc!=IFS_FS_OK)goto done;
+            if(collision.found || k.offset==sequence){rc=IFS_FS_EXISTS;goto done;}
+        }
+        if(k.type==EXTENT_DATA) {
+            rc=tx_share_extent(&tx,k,data,le32(slot+21),id,5);
+            if(rc!=IFS_FS_OK)goto done;
+        }
+    }
+    for(uint32_t i=0;i<le32(live+96);++i) {
+        uint8_t *slot=live+101+25*i;Key k=disk_key(slot);
+        if(k.type!=EXTENT_DATA)continue;
+        uint8_t *data=live+101+le32(slot+17);
+        if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
+        if(!data[20])continue;
+        if(le32(slot+21)!=53){rc=IFS_FS_CORRUPT;goto done;}
+        rc=tx_drop_file_allocation(&tx,5,k.id,k.offset,data);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    /* Keep the active root header so the CoW publisher validates its former
+     * owner and allocation generation. Install the snapshot's item table. */
+    memcpy(live+96,restored+96,r->node-96);
+    Key names[]={{r->root_inode,DIR_ITEM,btrfs_name_hash((const uint8_t *)name,n)},
+                 {r->root_inode,DIR_INDEX,sequence}};
+    for(unsigned i=0;i<2;++i) {
+        rc=i?tx_insert(&tx,TX_FILE,names[i],30+n,&item):tx_append_record(&tx,names[i],30+n,&item);
+        if(rc!=IFS_FS_OK)goto done;
+        infiltratr_store_le64(item,id);item[8]=ROOT_ITEM;infiltratr_store_le64(item+9,UINT64_MAX);
+        infiltratr_store_le64(item+17,tx.generation);infiltratr_store_le16(item+27,(uint16_t)n);
+        item[29]=2;memcpy(item+30,name,n);
+    }
+    rc=tx_parent_delta(&tx,r->root_inode,2*(int)n);
+    if(rc==IFS_FS_OK)rc=tx_publish(&tx);
+done:
+    release(r,restored);tx_close(&tx);
+    return rc;
 }
