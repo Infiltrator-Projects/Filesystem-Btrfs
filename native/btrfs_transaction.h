@@ -738,3 +738,134 @@ done:
     tx_close(&tx);
     return rc;
 }
+
+typedef struct {
+    File parent;
+    const char *name;
+    size_t length;
+    DirectorySearch entry;
+} TxPath;
+
+static int tx_path(BtrfsReader *r,const char *path,TxPath *out)
+{
+    if(!path || *path!='/')return IFS_FS_INVALID;
+    const char *name=path;
+    for(const char *p=path;*p;++p)if(*p=='/')name=p+1;
+    size_t length=strlen(name),prefix=(size_t)(name-path);
+    if(!length || length>255 || (length==1 && *name=='.') ||
+       (length==2 && !memcmp(name,"..",2)))return IFS_FS_INVALID;
+    char *parent=allocate(r,prefix+1);
+    if(!parent)return IFS_FS_NO_MEMORY;
+    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
+    const char *component;size_t bytes;
+    int rc=resolve(r,parent,&out->parent,&component,&bytes);
+    release(r,parent);
+    if(rc!=IFS_FS_OK)return rc;
+    if((out->parent.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
+    if(out->parent.tree.owner!=5 || out->parent.subvolume_stub ||
+       out->parent.inode.flags)return IFS_FS_UNSUPPORTED;
+    out->name=name;out->length=length;
+    out->entry=(DirectorySearch){.match=name,.length=(uint32_t)length};
+    return range(r,out->parent.tree,out->parent.id,DIR_INDEX,dir_item,&out->entry);
+}
+
+static int tx_parent_delta(BtrfsTransaction *tx,uint64_t id,int delta)
+{
+    uint32_t size;
+    uint8_t *p=tx_find(tx->leaf[TX_FILE],(Key){id,INODE_ITEM,0},&size);
+    if(!p || size!=160 || le64(p+72)==UINT64_MAX)return IFS_FS_CORRUPT;
+    uint64_t old=le64(p+16);
+    if((delta<0 && old<(uint64_t)(-delta)) || (delta>0 && (uint64_t)delta>UINT64_MAX-old))
+        return IFS_FS_CORRUPT;
+    infiltratr_store_le64(p+16,old+delta);infiltratr_store_le64(p+8,tx->generation);
+    infiltratr_store_le64(p+72,le64(p+72)+1);
+    tx_store_time(p+124,(int64_t)tx->now);tx_store_time(p+136,(int64_t)tx->now);
+    return IFS_FS_OK;
+}
+static int tx_check_ancestry(uint8_t *leaf,uint64_t moved,uint64_t parent)
+{
+    uint32_t count=le32(leaf+96);
+    for(uint32_t depth=0;depth<=count;++depth) {
+        if(parent==moved)return IFS_FS_INVALID;
+        if(parent==256)return IFS_FS_OK;
+        uint32_t index=btrfs_slot_index(leaf,parent,12,0);
+        if(index==count)return IFS_FS_CORRUPT;
+        Key ref=disk_key(leaf+101+25*index);
+        if(ref.id!=parent || ref.type!=12)return IFS_FS_UNSUPPORTED;
+        parent=ref.offset;
+    }
+    return IFS_FS_CORRUPT;
+}
+int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path)
+{
+    TxPath from,to;
+    int rc=tx_path(r,old_path,&from);
+    if(rc!=IFS_FS_OK || !from.entry.found)return rc==IFS_FS_OK?IFS_FS_NOT_FOUND:rc;
+    rc=tx_path(r,new_path,&to);
+    if(rc!=IFS_FS_OK)return rc;
+    if(from.entry.location.type!=INODE_ITEM)return IFS_FS_UNSUPPORTED;
+    File f=from.parent;
+    rc=follow(r,&f,&from.entry);
+    if(rc!=IFS_FS_OK)return rc;
+    if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    if(to.entry.found) {
+        if(to.entry.location.type==INODE_ITEM && to.entry.location.id==f.id)return IFS_FS_OK;
+        return IFS_FS_EXISTS;
+    }
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r,0,false);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE],*p;
+    if((f.inode.mode&0170000u)==0040000u) {
+        rc=tx_check_ancestry(leaf,f.id,to.parent.id);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    uint64_t seq=from.entry.sequence;
+    if(from.parent.id!=to.parent.id) {
+        seq=2;
+        uint32_t end=btrfs_slot_index(leaf,to.parent.id,DIR_INDEX+1,0);
+        if(end) {
+            Key prev=disk_key(leaf+101+25*(end-1));
+            if(prev.id==to.parent.id && prev.type==DIR_INDEX) {
+                if(prev.offset==UINT64_MAX){rc=IFS_FS_NO_SPACE;goto done;}
+                seq=prev.offset+1;
+            }
+        }
+    }
+    Key oldkeys[]={{from.parent.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)from.name,from.length)},
+                   {from.parent.id,DIR_INDEX,from.entry.sequence},{f.id,12,from.parent.id}};
+    for(unsigned i=0;i<3;++i) {
+        rc=tx_unlink_record(&tx,oldkeys[i],from.name,from.length,f.id,from.entry.sequence);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    rc=tx_append_record(&tx,(Key){f.id,12,to.parent.id},10+(uint32_t)to.length,&p);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(p,seq);infiltratr_store_le16(p+8,(uint16_t)to.length);
+    memcpy(p+10,to.name,to.length);
+    Key keys[]={{to.parent.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)to.name,to.length)},
+                {to.parent.id,DIR_INDEX,seq}};
+    for(unsigned i=0;i<2;++i) {
+        rc=i?tx_insert(&tx,TX_FILE,keys[i],30+(uint32_t)to.length,&p):
+             tx_append_record(&tx,keys[i],30+(uint32_t)to.length,&p);
+        if(rc!=IFS_FS_OK)goto done;
+        infiltratr_store_le64(p,f.id);p[8]=INODE_ITEM;
+        infiltratr_store_le64(p+17,tx.generation);infiltratr_store_le16(p+27,(uint16_t)to.length);
+        p[29]=from.entry.type;memcpy(p+30,to.name,to.length);
+    }
+    if(from.parent.id==to.parent.id)
+        rc=tx_parent_delta(&tx,from.parent.id,2*((int)to.length-(int)from.length));
+    else {
+        rc=tx_parent_delta(&tx,from.parent.id,-2*(int)from.length);
+        if(rc==IFS_FS_OK)rc=tx_parent_delta(&tx,to.parent.id,2*(int)to.length);
+    }
+    if(rc!=IFS_FS_OK)goto done;
+    uint32_t size;
+    p=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
+    if(!p || size!=160 || le64(p+72)==UINT64_MAX){rc=IFS_FS_CORRUPT;goto done;}
+    infiltratr_store_le64(p+8,tx.generation);infiltratr_store_le64(p+72,le64(p+72)+1);
+    tx_store_time(p+124,(int64_t)tx.now);
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
