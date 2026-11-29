@@ -44,7 +44,6 @@ typedef struct {
     uintptr_t token;
     unsigned active,mutation;
     BtrfsReader *reader;
-    IfsFsVolumeInfoV2 info;
     IfsFsHostRuntimeV2 host;
     struct OpenHandle *handles;
 } Mount;
@@ -88,15 +87,12 @@ static int mount_volume_impl(const IfsFsHostRuntimeV2 *h, void **handle, IfsFsVo
     if (!(h->capabilities & IFS_FS_HOST_READ_ONLY) &&
         !(h->capabilities & IFS_FS_HOST_EXCLUSIVE))
         return IFS_FS_ACCESS;
-    IfsFsVolumeInfoV2 measured;
-    uint32_t variant;
-    int rc = inspect(h, &variant, &measured);
-    if (rc != IFS_FS_OK)
-        return rc;
-    BtrfsReader *reader = NULL;
-    rc = btrfs_reader_open(h, &reader);
-    if (rc != IFS_FS_OK)
-        return rc;
+    BtrfsReader *reader=NULL;
+    int rc=btrfs_reader_open(h,&reader);
+    if(rc!=IFS_FS_OK)return rc;
+    IfsFsVolumeInfoV2 measured={.structure_bytes=sizeof(measured)};
+    rc=btrfs_reader_info(reader,&measured);
+    if(rc!=IFS_FS_OK){btrfs_reader_close(reader);return rc;}
     lock_mounts();
     for(unsigned i=0;i<IFS_FS_RO_MAX_SESSIONS_V2;++i) {
         Mount *other=&mounts[i];
@@ -117,7 +113,7 @@ static int mount_volume_impl(const IfsFsHostRuntimeV2 *h, void **handle, IfsFsVo
             if (next_token==UINTPTR_MAX) break;
             token=++next_token ^ (uintptr_t)(void *)mounts;
         }
-        mounts[i] = (Mount){.token=token,.reader=reader,.info=measured};
+        mounts[i] = (Mount){.token=token,.reader=reader};
         size_t supplied=h->structure_bytes<sizeof(mounts[i].host)?
             h->structure_bytes:sizeof(mounts[i].host);
         memcpy(&mounts[i].host,h,supplied);
@@ -146,17 +142,6 @@ static int unmount_volume(void *handle)
     unlock_mounts();
     btrfs_reader_close(reader);
     return IFS_FS_OK;
-}
-static int query_volume(void *handle, IfsFsVolumeInfoV2 *info)
-{
-    if (!info || info->structure_bytes < sizeof(*info))
-        return IFS_FS_INVALID;
-    lock_mounts();
-    Mount *m = find_mount(handle);
-    if (m)
-        *info = m->info;
-    unlock_mounts();
-    return m ? IFS_FS_OK : IFS_FS_INVALID;
 }
 static Mount *acquire(void *handle)
 {
@@ -187,6 +172,11 @@ static int finished(Mount *m, int rc)
     --m->active;
     unlock_mounts();
     return rc;
+}
+static int query_volume(void *handle,IfsFsVolumeInfoV2 *info)
+{
+    Mount *m=acquire(handle);
+    return m ? finished(m,btrfs_reader_info(m->reader,info)) : IFS_FS_INVALID;
 }
 static int stat_file(void *handle, const char *path, IfsFsEntryV2 *entry)
 {
