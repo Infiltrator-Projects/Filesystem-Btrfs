@@ -1180,6 +1180,88 @@ int btrfs_reader_read(BtrfsReader *r, const char *path, uint64_t offset, void *o
     if((f.inode.mode&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
     return read_contents(r,&f,offset,out,bytes);
 }
+/* Resolve handle paths in the mounted subvolume namespace. Keep the actual
+ * target path on the handle so later reads address the same directory entry.
+ * Relative links begin in the containing directory, including at subvolume
+ * boundaries. An absolute link restarts at the mounted root. */
+int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool directory,
+                           char **target, uint64_t *size)
+{
+    if (!r || !target || !size || !path || path[0]!='/')
+        return IFS_FS_INVALID;
+    *target=NULL;
+    size_t bytes=strlen(path);
+    if (bytes==SIZE_MAX) return IFS_FS_NO_SPACE;
+    size_t capacity=bytes+1 < 4096 ? 4096 : bytes+1;
+    char *canonical=allocate(r,capacity), *pending=allocate(r,capacity);
+    int rc=IFS_FS_NO_MEMORY;
+    if (!canonical || !pending) goto done;
+    memcpy(pending,path,bytes+1);
+    canonical[0]='/'; canonical[1]=0;
+    size_t used=1;
+    char *cursor=pending;
+    unsigned links=0;
+    File f;
+    const char *name;
+    size_t n;
+    rc=resolve(r,canonical,&f,&name,&n);
+    while (rc==IFS_FS_OK && *cursor) {
+        if ((f.inode.mode & 0170000u)!=0040000u) { rc=IFS_FS_NOT_FOUND; break; }
+        if (*cursor=='/') { ++cursor; continue; }
+        const char *component=cursor;
+        while (*cursor && *cursor!='/') ++cursor;
+        n=(size_t)(cursor-component);
+        if (n>255) { rc=IFS_FS_INVALID; break; }
+        if (n==1 && component[0]=='.') continue;
+        if (n==2 && !memcmp(component,"..",2)) {
+            while (used>1 && canonical[used-1]!='/') --used;
+            if (used>1) --used;
+            canonical[used]=0;
+            rc=resolve(r,canonical,&f,&name,&n);
+            continue;
+        }
+        if (f.subvolume_stub) { rc=IFS_FS_NOT_FOUND; break; }
+        DirectorySearch d={.match=component,.length=(uint32_t)n};
+        rc=range(r,f.tree,f.id,DIR_INDEX,dir_item,&d);
+        if (rc!=IFS_FS_OK) break;
+        if (!d.found) { rc=IFS_FS_NOT_FOUND; break; }
+        File child=f;
+        rc=follow(r,&child,&d);
+        if (rc!=IFS_FS_OK) break;
+        if ((child.inode.mode & 0170000u)==0120000u) {
+            if (nofollow || ++links>40) { rc=IFS_FS_UNSUPPORTED; break; }
+            uint64_t length=child.inode.size;
+            size_t remaining=strlen(cursor);
+            if (!length || length>4095 || length>=capacity-remaining) {
+                rc=IFS_FS_INVALID; break;
+            }
+            memmove(pending+(size_t)length,cursor,remaining+1);
+            rc=read_contents(r,&child,0,pending,(uint32_t)length);
+            if (rc!=IFS_FS_OK) break;
+            if (memchr(pending,0,(size_t)length)) { rc=IFS_FS_CORRUPT; break; }
+            cursor=pending;
+            if (*cursor=='/') {
+                used=1; canonical[used]=0;
+                rc=resolve(r,canonical,&f,&name,&n);
+            }
+            continue;
+        }
+        size_t separator=used!=1;
+        if (n+separator>=capacity-used) { rc=IFS_FS_NO_SPACE; break; }
+        if (separator) canonical[used++]='/';
+        memcpy(canonical+used,component,n);
+        used+=n; canonical[used]=0;
+        f=child;
+        /* Leave a trailing slash for directory validation on the next turn. */
+        if (*cursor=='/' && (f.inode.mode & 0170000u)==0040000u) ++cursor;
+    }
+    if (rc==IFS_FS_OK && (f.inode.mode & 0170000u)!=(directory?0040000u:0100000u))
+        rc=directory?IFS_FS_INVALID:IFS_FS_UNSUPPORTED;
+    if (rc==IFS_FS_OK) { *size=f.inode.size; *target=canonical; canonical=NULL; }
+done:
+    release(r,canonical); release(r,pending);
+    return rc;
+}
 int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
                           uint32_t capacity,uint32_t *written)
 {

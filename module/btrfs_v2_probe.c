@@ -252,11 +252,13 @@ static int open_file(void *volume,const char *path,uint32_t flags,void **out)
     *out=NULL;
     if(flags&~(IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW))return IFS_FS_UNSUPPORTED;
     Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
-    char name[256];IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),
-        .name=name,.name_capacity=sizeof(name)};
-    int rc=btrfs_reader_stat(m->reader,path,&entry);
-    if(rc==IFS_FS_OK && entry.type!=IFS_FS_ENTRY_FILE)rc=IFS_FS_UNSUPPORTED;
-    if(rc==IFS_FS_OK)rc=allocate_open(m,path,flags,0u,entry.size_bytes,out);
+    char *target=NULL; uint64_t size;
+    int rc=btrfs_reader_open_path(m->reader,path,(flags & IFS_FS_OPEN_NOFOLLOW)!=0,
+                                  false,&target,&size);
+    if(rc==IFS_FS_OK) {
+        rc=allocate_open(m,target,flags,0u,size,out);
+        m->host.release(m->host.context,target);
+    }
     return finished(m,rc);
 }
 static int open_directory(void *volume,const char *path,void **out)
@@ -264,11 +266,12 @@ static int open_directory(void *volume,const char *path,void **out)
     if(!out)return IFS_FS_INVALID;
     *out=NULL;
     Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
-    char name[256];IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),
-        .name=name,.name_capacity=sizeof(name)};
-    int rc=btrfs_reader_stat(m->reader,path,&entry);
-    if(rc==IFS_FS_OK && entry.type!=IFS_FS_ENTRY_DIRECTORY)rc=IFS_FS_INVALID;
-    if(rc==IFS_FS_OK)rc=allocate_open(m,path,IFS_FS_OPEN_READ,1u,0u,out);
+    char *target=NULL; uint64_t size;
+    int rc=btrfs_reader_open_path(m->reader,path,false,true,&target,&size);
+    if(rc==IFS_FS_OK) {
+        rc=allocate_open(m,target,IFS_FS_OPEN_READ,1u,0u,size,out);
+        m->host.release(m->host.context,target);
+    }
     return finished(m,rc);
 }
 static int close_open(void *volume,void *token,uint32_t directory)
