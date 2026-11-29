@@ -88,7 +88,7 @@ unsigned btrfs_digest_size(unsigned type)
     return type == 0 ? 4u : type == 1 ? 8u : type <= 3 ? 32u : 0u;
 }
 
-static void btrfs_digest(unsigned type, const uint8_t *data, size_t bytes, uint8_t *out)
+void btrfs_digest(unsigned type, const uint8_t *data, size_t bytes, uint8_t *out)
 {
     if (type == 3)
         btrfs_blake2b256(data, bytes, out);

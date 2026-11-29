@@ -4,13 +4,16 @@
  * committed allocation trees, flush their contents, then publish the roots.
  */
 #include "btrfs_leaf.h"
-enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_COUNT };
+enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_CSUM, TX_COUNT };
 typedef struct {
     BtrfsReader *r;
     Tree old[TX_COUNT];
     uint8_t *leaf[TX_COUNT], *super;
     const Mapping *chunk;
-    uint64_t fresh, generation, now;
+    uint64_t fresh, generation, now, used;
+    unsigned trees;
+    uint32_t data_bytes;
+    uint8_t *data;
 } BtrfsTransaction;
 
 static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
@@ -30,10 +33,14 @@ static void tx_close(BtrfsTransaction *tx)
 {
     for(unsigned i=0;i<TX_COUNT;++i)release(tx->r,tx->leaf[i]);
     release(tx->r,tx->super);
+    release(tx->r,tx->data);
 }
-static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
+static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
+    tx->trees=change_csum?TX_COUNT:TX_CSUM;
+    tx->used=r->used;
+    tx->data_bytes=data_bytes;
     if((r->host.capabilities & IFS_FS_HOST_READ_ONLY) ||
        !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
        !(r->host.capabilities & IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
@@ -57,8 +64,8 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
     rc=lookup_root(r,2,&extent);
     if(rc!=IFS_FS_OK)return rc;
     tx->old[TX_ROOT]=r->roots; tx->old[TX_EXTENT]=extent.tree;
-    tx->old[TX_FILE]=r->files; tx->old[TX_FREE]=r->free_space;
-    for(unsigned i=0;i<TX_COUNT;++i) {
+    tx->old[TX_FILE]=r->files; tx->old[TX_FREE]=r->free_space; tx->old[TX_CSUM]=r->checksums;
+    for(unsigned i=0;i<tx->trees;++i) {
         if(tx->old[i].level)return IFS_FS_UNSUPPORTED;
         uint32_t n;
         rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
@@ -78,7 +85,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
         if(m->flags!=5 || m->stripes!=1 || m->logical<65536 ||
            m->physical[0]<(UINT64_C(1)<<20))continue;
         bool contains=true;
-        for(unsigned j=0;j<TX_COUNT;++j) {
+        for(unsigned j=0;j<tx->trees;++j) {
             uint64_t at=tx->old[j].logical;
             if(at<m->logical || at-m->logical>=m->length ||
                r->node>m->length-(at-m->logical))contains=false;
@@ -105,7 +112,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
         if(!count)return IFS_FS_CORRUPT;
         for(unsigned i=0;i<count;++i) {
             cursor=spans[i].physical_offset+spans[i].length;
-            if(!tx->fresh && spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=TX_COUNT*(uint64_t)r->node) {
+            if(!tx->fresh && spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=tx->trees*(uint64_t)r->node+data_bytes) {
                 tx->fresh=tx->chunk->logical+(spans[i].physical_offset-tx->chunk->physical[0]);
             }
         }
@@ -116,7 +123,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r)
 static int tx_move_roots(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
-    for(unsigned i=0;i<TX_COUNT;++i) {
+    for(unsigned i=0;i<tx->trees;++i) {
         uint64_t at=tx->fresh+i*(uint64_t)r->node;
         Tree old=tx->old[i];
         uint32_t size;
@@ -192,7 +199,13 @@ static int tx_publish(BtrfsTransaction *tx)
     int rc=tx_move_roots(tx);
     if(rc==IFS_FS_OK)rc=tx_free_runs(tx);
     if(rc!=IFS_FS_OK)return rc;
-    for(unsigned i=0;i<TX_COUNT;++i) {
+    if(tx->data_bytes) {
+        uint64_t data_at=tx->fresh+tx->trees*(uint64_t)r->node;
+        uint64_t physical=tx->chunk->physical[0]+(data_at-tx->chunk->logical);
+        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->data,tx->data_bytes);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    for(unsigned i=0;i<tx->trees;++i) {
         uint64_t physical=tx->chunk->physical[0]+(le64(tx->leaf[i]+48)-tx->chunk->logical);
         btrfs_block_digest(r->checksum_type,tx->leaf[i],r->node);
         rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->leaf[i],r->node);
@@ -202,6 +215,7 @@ static int tx_publish(BtrfsTransaction *tx)
     uint8_t *super=tx->super;
     infiltratr_store_le64(super+72,tx->generation);
     infiltratr_store_le64(super+80,tx->fresh);
+    infiltratr_store_le64(super+120,tx->used);
     if(le64(super+563)==r->generation)infiltratr_store_le64(super+563,tx->generation);
     /* Rotate past the previous backup set while retaining prior entries.
      * Read unchanged root identities from the original, verified roots. */
@@ -226,7 +240,7 @@ static int tx_publish(BtrfsTransaction *tx)
         infiltratr_store_le64(backup+i*16+8,generation);
         backup[152+i]=(uint8_t)level;
     }
-    infiltratr_store_le64(backup+96,r->total);infiltratr_store_le64(backup+104,r->used);
+    infiltratr_store_le64(backup+96,r->total);infiltratr_store_le64(backup+104,tx->used);
     infiltratr_store_le64(backup+112,1);
     const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
     /* Once publication starts an I/O error can leave the newer generation
@@ -240,6 +254,9 @@ static int tx_publish(BtrfsTransaction *tx)
         if(rc!=IFS_FS_OK)return rc;
         if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
     }
+    r->used=tx->used;
+    if(tx->trees==TX_COUNT)
+        r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,0};
     r->generation=tx->generation;
     r->roots=(Tree){tx->fresh,tx->generation,1,0};
     r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,5,0};
@@ -270,7 +287,7 @@ int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type)
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&existing);
     if(rc!=IFS_FS_OK || existing.found)return rc!=IFS_FS_OK?rc:IFS_FS_EXISTS;
     BtrfsTransaction tx={0};
-    rc=tx_open(&tx,r);
+    rc=tx_open(&tx,r,0,false);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE], *v;
     uint64_t id=256,index=2;
@@ -331,6 +348,37 @@ done:
     return rc;
 }
 
+static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
+{
+    BtrfsReader *r=tx->r;
+    uint32_t bytes=tx->data_bytes;
+    uint64_t at=tx->fresh+tx->trees*(uint64_t)r->node;
+    uint8_t *p;
+    int rc=tx_insert(tx,TX_EXTENT,(Key){at,168,bytes},53,&p);
+    if(rc!=IFS_FS_OK)return rc;
+    infiltratr_store_le64(p,1);infiltratr_store_le64(p+8,tx->generation);
+    infiltratr_store_le64(p+16,1);p[24]=178;
+    infiltratr_store_le64(p+25,5);infiltratr_store_le64(p+33,inode);
+    infiltratr_store_le32(p+49,1);
+    unsigned width=btrfs_digest_size(r->checksum_type);
+    uint32_t sectors=bytes/r->sector;
+    rc=tx_insert(tx,TX_CSUM,(Key){UINT64_MAX-9,EXTENT_CSUM,at},sectors*width,&p);
+    if(rc!=IFS_FS_OK)return rc;
+    for(uint32_t i=0;i<sectors;++i)
+        btrfs_digest(r->checksum_type,tx->data+(size_t)i*r->sector,r->sector,p+i*width);
+    rc=tx_insert(tx,TX_FILE,(Key){inode,EXTENT_DATA,0},53,&p);
+    if(rc!=IFS_FS_OK)return rc;
+    infiltratr_store_le64(p,tx->generation);infiltratr_store_le64(p+8,bytes);
+    p[20]=1;infiltratr_store_le64(p+21,at);infiltratr_store_le64(p+29,bytes);
+    infiltratr_store_le64(p+45,bytes);
+    uint32_t size;
+    p=tx_find(tx->leaf[TX_EXTENT],(Key){tx->chunk->logical,192,tx->chunk->length},&size);
+    if(!p || size!=24 || bytes>tx->chunk->length-le64(p) ||
+       bytes>r->total-tx->used)return IFS_FS_CORRUPT;
+    infiltratr_store_le64(p,le64(p)+bytes);tx->used+=bytes;
+    return IFS_FS_OK;
+}
+
 int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
                              const void *source,uint32_t bytes,bool truncate)
 {
@@ -350,9 +398,16 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
     if((!truncate && !bytes) || (truncate && offset==file.inode.size))return IFS_FS_OK;
     uint64_t end=offset+bytes;
     uint64_t size=truncate?offset:(end>file.inode.size?end:file.inode.size);
-    if(size>=r->sector || file.inode.size>=r->sector)return IFS_FS_UNSUPPORTED;
+    uint64_t allocated=0;
+    if(size>=r->sector || size+21u>r->node/2) {
+        unsigned width=btrfs_digest_size(r->checksum_type);
+        if(!width || size>(uint64_t)((r->node-126)/width)*r->sector)
+            return IFS_FS_UNSUPPORTED;
+        allocated=((size+r->sector-1)/r->sector)*r->sector;
+        if(allocated>UINT32_MAX)return IFS_FS_UNSUPPORTED;
+    }
     BtrfsTransaction tx={0};
-    rc=tx_open(&tx,r);
+    rc=tx_open(&tx,r,(uint32_t)allocated,allocated!=0);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE];
     Key key={file.id,EXTENT_DATA,0};
@@ -373,16 +428,20 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
             inline_data=true;
         }
     }
-    uint8_t *plain=size?allocate(r,(size_t)size):NULL;
+    size_t buffer_bytes=allocated?(size_t)allocated:(size_t)size;
+    uint8_t *plain=buffer_bytes?allocate(r,buffer_bytes):NULL;
     if(size && !plain) {rc=IFS_FS_NO_MEMORY;goto done;}
     if(size) {
-        memset(plain,0,(size_t)size);
+        memset(plain,0,buffer_bytes);
         uint32_t keep=(uint32_t)(size<file.inode.size?size:file.inode.size);
         if(keep)rc=read_contents(r,&file,0,plain,keep);
         if(rc==IFS_FS_OK && !truncate)memcpy(plain+offset,source,bytes);
     }
     if(rc==IFS_FS_OK && inline_data)btrfs_leaf_remove(leaf,index);
-    if(rc==IFS_FS_OK && size) {
+    if(rc==IFS_FS_OK && allocated) {
+        tx.data=plain;plain=NULL;
+        rc=tx_add_file_allocation(&tx,file.id);
+    } else if(rc==IFS_FS_OK && size) {
         uint8_t *extent;
         rc=tx_insert(&tx,TX_FILE,key,21+(uint32_t)size,&extent);
         if(rc==IFS_FS_OK) {
@@ -399,7 +458,7 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
         rc=IFS_FS_CORRUPT;goto done;
     }
     infiltratr_store_le64(inode_item+8,tx.generation);
-    infiltratr_store_le64(inode_item+16,size);infiltratr_store_le64(inode_item+24,size);
+    infiltratr_store_le64(inode_item+16,size);infiltratr_store_le64(inode_item+24,allocated?allocated:size);
     infiltratr_store_le64(inode_item+72,le64(inode_item+72)+1);
     for(unsigned i=1;i<=2;++i) {
         infiltratr_store_le64(inode_item+112+12*i,tx.now/1000000000);
