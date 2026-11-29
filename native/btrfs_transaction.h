@@ -523,7 +523,7 @@ int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
     return tx_create_name(r,path,mode==0100000u?IFS_FS_ENTRY_FILE:IFS_FS_ENTRY_LINK,NULL,&f);
 }
 
-static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
+static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t offset)
 {
     BtrfsReader *r=tx->r;
     uint32_t bytes=tx->data_bytes;
@@ -534,14 +534,14 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
     infiltratr_store_le64(p,1);infiltratr_store_le64(p+8,tx->generation);
     infiltratr_store_le64(p+16,1);p[24]=178;
     infiltratr_store_le64(p+25,5);infiltratr_store_le64(p+33,inode);
-    infiltratr_store_le32(p+49,1);
+    infiltratr_store_le64(p+41,offset);infiltratr_store_le32(p+49,1);
     unsigned width=btrfs_digest_size(r->checksum_type);
     uint32_t sectors=bytes/r->sector;
     rc=tx_insert(tx,TX_CSUM,(Key){UINT64_MAX-9,EXTENT_CSUM,at},sectors*width,&p);
     if(rc!=IFS_FS_OK)return rc;
     for(uint32_t i=0;i<sectors;++i)
         btrfs_digest(r->checksum_type,tx->data+(size_t)i*r->sector,r->sector,p+i*width);
-    rc=tx_insert(tx,TX_FILE,(Key){inode,EXTENT_DATA,0},53,&p);
+    rc=tx_insert(tx,TX_FILE,(Key){inode,EXTENT_DATA,offset},53,&p);
     if(rc!=IFS_FS_OK)return rc;
     infiltratr_store_le64(p,tx->generation);infiltratr_store_le64(p+8,bytes);
     p[20]=1;infiltratr_store_le64(p+21,at);infiltratr_store_le64(p+29,bytes);
@@ -655,6 +655,140 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t 
     return IFS_FS_OK;
 }
 
+/* The ordinary data backreference identifies the original file offset
+ * (item key minus allocation offset). Slicing preserves that identity.
+ * Two retained items referencing one allocation require one extra ref. */
+static int tx_share_extent(BtrfsTransaction *,Key,const uint8_t *,uint32_t,uint64_t,uint64_t);
+
+static int tx_insert_slice(BtrfsTransaction *tx,Key key,const uint8_t old[53],
+                           uint64_t skip,uint64_t length)
+{
+    uint8_t *p;
+    key.offset+=skip;
+    int rc=tx_insert(tx,TX_FILE,key,53,&p);
+    if(rc!=IFS_FS_OK)return rc;
+    memcpy(p,old,53);
+    infiltratr_store_le64(p+37,le64(old+21)?le64(old+37)+skip:0);
+    infiltratr_store_le64(p+45,length);
+    if(!le64(old+21))infiltratr_store_le64(p+8,length);
+    return IFS_FS_OK;
+}
+
+/* Replace only the sector-aligned window touched by a write. Unaffected
+ * file extents, their checksums, and shared allocation references remain
+ * intact. All reference changes are staged in the same CoW transaction.
+ * Inline files use the existing conversion path; unsupported allocation
+ * layouts are rejected before the publication routine can write anything. */
+static int tx_write_window(BtrfsReader *r,File file,uint64_t offset,
+                           const void *source,uint32_t bytes)
+{
+    uint64_t end=offset+bytes, start=offset-offset%r->sector;
+    if(end>UINT64_MAX-(r->sector-1u))return IFS_FS_UNSUPPORTED;
+    uint64_t stop=(end+r->sector-1u)&~((uint64_t)r->sector-1u);
+    uint64_t span=stop-start;
+    unsigned width=btrfs_digest_size(r->checksum_type);
+    if(!width || span>UINT32_MAX || span/r->sector>(r->node-126u)/width)
+        return IFS_FS_UNSUPPORTED;
+    BtrfsTransaction tx={0};
+    int rc=tx_open(&tx,r,(uint32_t)span,true);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE];
+    uint32_t first=btrfs_slot_index(leaf,file.id,EXTENT_DATA,0);
+    uint32_t last=first,count=le32(leaf+96);
+    uint64_t previous=0,removed=0;
+    /* Validate extent ordering and geometry before changing any records.
+     * Inline data needs conversion rather than splitting a disk extent. */
+    for(;last<count;++last) {
+        uint8_t *slot=leaf+101+25*last;Key k=disk_key(slot);
+        if(k.id!=file.id || k.type!=EXTENT_DATA)break;
+        uint32_t n=le32(slot+21);
+        uint8_t *p=leaf+101+le32(slot+17);
+        if(n<21){rc=IFS_FS_CORRUPT;goto done;}
+        if(!p[20]){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(n!=53 || p[20]>2){rc=IFS_FS_CORRUPT;goto done;}
+        if(p[16] || p[17] || le16(p+18)){rc=IFS_FS_UNSUPPORTED;goto done;}
+        uint64_t len=le64(p+45),delta=le64(p+37),disk=le64(p+21),
+                 allocated=le64(p+29),ram=le64(p+8);
+        if(!len || len%r->sector || k.offset%r->sector ||
+           k.offset<previous || (!r->implicit_holes && k.offset!=previous) ||
+           len>UINT64_MAX-k.offset) {rc=IFS_FS_CORRUPT;goto done;}
+        if(disk) {
+            if(disk%r->sector || allocated%r->sector || delta%r->sector ||
+               !allocated || ram!=allocated || delta>allocated ||
+               len>allocated-delta || allocated>UINT64_MAX-disk) {
+                rc=IFS_FS_CORRUPT;goto done;
+            }
+        } else if(allocated || delta || p[20]!=1) {
+            rc=IFS_FS_CORRUPT;goto done;
+        }
+        previous=k.offset+len;
+    }
+    if(!r->implicit_holes && previous<file.inode.size) {
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    tx.data=allocate(r,(size_t)span);
+    if(!tx.data){rc=IFS_FS_NO_MEMORY;goto done;}
+    memset(tx.data,0,(size_t)span);
+    if(start<file.inode.size) {
+        uint64_t available=file.inode.size-start;
+        uint32_t keep=(uint32_t)(available<span?available:span);
+        rc=read_contents(r,&file,start,tx.data,keep);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    memcpy(tx.data+(size_t)(offset-start),source,bytes);
+    for(uint32_t i=last;i>first;) {
+        uint8_t *slot=leaf+101+25*(--i);Key key=disk_key(slot);
+        uint8_t old[53];memcpy(old,leaf+101+le32(slot+17),53);
+        uint64_t extent_end=key.offset+le64(old+45);
+        if(extent_end<=start || key.offset>=stop)continue;
+        uint64_t lo=key.offset>start?key.offset:start;
+        uint64_t hi=extent_end<stop?extent_end:stop;
+        uint64_t left=lo-key.offset,right=extent_end-hi;
+        if(le64(old+21)) {
+            if(hi-lo>UINT64_MAX-removed){rc=IFS_FS_CORRUPT;goto done;}
+            removed+=hi-lo;
+            if(left && right)rc=tx_share_extent(&tx,key,old,53,5,5);
+            else if(!left && !right)rc=tx_drop_file_allocation(&tx,5,file.id,key.offset,old);
+            if(rc!=IFS_FS_OK)goto done;
+        }
+        btrfs_leaf_remove(leaf,i);
+        if(left)rc=tx_insert_slice(&tx,key,old,0,left);
+        if(rc==IFS_FS_OK && right)rc=tx_insert_slice(&tx,key,old,hi-key.offset,right);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    /* Old-format volumes describe gaps explicitly. The new allocation
+     * starts at start, not zero, so a sparse extension consumes no data
+     * blocks for the gap. */
+    if(!r->implicit_holes && start>previous) {
+        uint8_t *hole;
+        rc=tx_insert(&tx,TX_FILE,(Key){file.id,EXTENT_DATA,previous},53,&hole);
+        if(rc!=IFS_FS_OK)goto done;
+        infiltratr_store_le64(hole,tx.generation);
+        infiltratr_store_le64(hole+8,start-previous);
+        hole[20]=1;infiltratr_store_le64(hole+45,start-previous);
+    }
+    rc=tx_add_file_allocation(&tx,file.id,start);
+    if(rc!=IFS_FS_OK)goto done;
+    uint32_t inode_bytes;
+    uint8_t *item=tx_find(leaf,(Key){file.id,INODE_ITEM,0},&inode_bytes);
+    if(!item || inode_bytes!=160 || le64(item+72)==UINT64_MAX ||
+       le64(item+24)<removed || span>UINT64_MAX-(le64(item+24)-removed)) {
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    infiltratr_store_le64(item+8,tx.generation);
+    infiltratr_store_le64(item+16,end>file.inode.size?end:file.inode.size);
+    infiltratr_store_le64(item+24,le64(item+24)-removed+span);
+    infiltratr_store_le64(item+72,le64(item+72)+1);
+    for(unsigned i=1;i<=2;++i) {
+        infiltratr_store_le64(item+112+12*i,tx.now/1000000000);
+        infiltratr_store_le32(item+120+12*i,(uint32_t)(tx.now%1000000000));
+    }
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
+
 static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *source,
                           uint32_t bytes,bool truncate,bool relocate,bool planning)
 {
@@ -669,6 +803,14 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE)))return IFS_FS_ACCESS;
     if(!relocate && ((!truncate && !bytes) || (truncate && offset==file.inode.size)))return IFS_FS_OK;
     uint64_t end=offset+bytes;
+    if(!truncate && !relocate && !planning && bytes &&
+       (file.inode.size>=r->sector || end>=r->sector)) {
+        rc=tx_write_window(r,file,offset,source,bytes);
+        /* The legacy whole-file path remains necessary for inline extents.
+         * Only an explicit unsupported result can select it: I/O failures
+         * must never trigger a second publication attempt. */
+        if(rc!=IFS_FS_UNSUPPORTED)return rc;
+    }
     uint64_t size=truncate?offset:(end>file.inode.size?end:file.inode.size);
     uint64_t allocated=0;
     if(relocate || size>=r->sector || size+21u>r->node/2) {
@@ -713,7 +855,7 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     }
     if(rc==IFS_FS_OK && allocated) {
         tx.data=plain;plain=NULL;
-        rc=tx_add_file_allocation(&tx,file.id);
+        rc=tx_add_file_allocation(&tx,file.id,0);
     } else if(rc==IFS_FS_OK && size) {
         uint8_t *extent;
         rc=tx_insert(&tx,TX_FILE,key,21+(uint32_t)size,&extent);
