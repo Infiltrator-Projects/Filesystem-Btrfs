@@ -35,6 +35,12 @@ static uint64_t now_ns(void *ctx)
     if(clock_gettime(CLOCK_REALTIME,&now))return 0;
     return (uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec;
 }
+static uint64_t monotonic_ns(void *ctx)
+{
+    (void)ctx;struct timespec now;
+    if(clock_gettime(CLOCK_MONOTONIC,&now))return 0;
+    return (uint64_t)now.tv_sec*UINT64_C(1000000000)+(uint64_t)now.tv_nsec;
+}
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"BTRFS format line %d: %s\n",__LINE__,#x);goto done;}}while(0)
 int main(int argc,char **argv)
 {
@@ -58,13 +64,13 @@ int main(int argc,char **argv)
     CHECK(ftruncate(m.fd,(off_t)m.bytes)==0);
     IfsFsHostRuntimeV2 h={
         .abi_version=IFS_FS_HOST_ABI_V2,.structure_bytes=sizeof(h),
-        .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,
+        .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE|IFS_FS_HOST_CLOCK,
         .volume_bytes=m.bytes,.logical_sector_bytes=m.sector,
         .physical_sector_bytes=m.sector,.maximum_transfer_bytes=m.sector,
         .context=&m,.read_at=rd,.write_at=wr,.flush=flush,
-        .allocate=allocate,.release=release,.random_bytes=entropy,.realtime_ns=now_ns
+        .allocate=allocate,.release=release,.random_bytes=entropy,.realtime_ns=now_ns,.monotonic_ns=monotonic_ns
     },ro=h;
-    ro.capabilities=IFS_FS_HOST_READ_ONLY;ro.write_at=NULL;ro.flush=NULL;
+    ro.capabilities=IFS_FS_HOST_READ_ONLY|IFS_FS_HOST_CLOCK;ro.write_at=NULL;ro.flush=NULL;
     CHECK(vol->format(&ro,variant,"NativeBTRFS",0u)==IFS_FS_ACCESS);
     CHECK(vol->format(&h,3u,"NativeBTRFS",0u)==IFS_FS_UNSUPPORTED);
     CHECK(vol->format(&h,variant,"Invalid/Name",0u)==IFS_FS_INVALID);
@@ -149,6 +155,21 @@ int main(int argc,char **argv)
           !memcmp(payload,got,sizeof(got)));
     CHECK(core->rename(mount,"/payload","/renamed")==IFS_FS_OK);
     CHECK(core->truncate(mount,"/renamed",4096)==IFS_FS_OK);
+    IfsFsExtentV2 prefix[2];
+    CHECK(defrag->map(mount,"/renamed",0,prefix,2,&runs)==IFS_FS_OK && runs==1 &&
+          prefix[0].physical_offset==edited[0].physical_offset && prefix[0].length==4096);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK);
+    free_before=info.free_bytes;
+    CHECK(core->truncate(mount,"/sparse",8u*1024u*1024u)==IFS_FS_OK);
+    CHECK(vol->query(mount,&info)==IFS_FS_OK && info.free_bytes<=free_before &&
+          free_before-info.free_bytes<65536);
+    CHECK(core->read(mount,"/sparse",7u*1024u*1024u,got,4096)==IFS_FS_OK);
+    for(unsigned i=0;i<4096;++i)CHECK(got[i]==0);
+    CHECK(core->truncate(mount,"/sparse",1048581)==IFS_FS_OK);
+    CHECK(core->truncate(mount,"/sparse",1048584)==IFS_FS_OK);
+    CHECK(core->read(mount,"/sparse",1048576,got,8)==IFS_FS_OK &&
+          !got[0] && !got[1] && !got[2] && !memcmp(got+3,patch,2) &&
+          !got[5] && !got[6] && !got[7]);
     for(unsigned i=0;i<24;++i) {
         CHECK(snprintf(path,sizeof(path),"/file-%02u",i)>0);
         CHECK(core->remove(mount,path)==IFS_FS_OK);
@@ -161,7 +182,8 @@ int main(int argc,char **argv)
     CHECK(core->read(mount,"/renamed",0,got,4096)==IFS_FS_OK && !memcmp(payload,got,4096));
     CHECK(core->stat(mount,"/sparse",&entry)==IFS_FS_OK && entry.size_bytes==1048584);
     CHECK(core->read(mount,"/sparse",1048576,got,8)==IFS_FS_OK &&
-          !got[0] && !got[1] && !got[2] && !memcmp(got+3,patch,sizeof(patch)));
+          !got[0] && !got[1] && !got[2] && !memcmp(got+3,patch,2) &&
+          !got[5] && !got[6] && !got[7]);
     CHECK(core->stat(mount,"/payload",&entry)==IFS_FS_NOT_FOUND);
     CHECK(core->stat(mount,"/file-23",&entry)==IFS_FS_NOT_FOUND);
     CHECK(core->unmount(mount)==IFS_FS_OK);
