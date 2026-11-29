@@ -50,7 +50,7 @@ struct BtrfsReader {
     uint32_t sector, node;
     unsigned checksum_type;
     uint64_t device, device_bytes, device_allocated, generation, root_inode,total,used;
-    Tree roots, files, checksums;
+    Tree roots, files, checksums, block_groups;
     Mapping *map;
     size_t mappings, capacity;
     bool implicit_holes;
@@ -1463,13 +1463,18 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
         if (rc!=IFS_FS_OK)
             return rc;
         uint64_t start=page.chunk->logical;
-        /* The extent tree is authoritative for this supported on-disk layout
-         * (separate block-group trees are excluded at mount). Only classify
-         * gaps after a full block-group scan agrees with its byte accounting. */
+        /* Newer volumes keep the usage item in a separate tree. Reconcile
+         * its exact chunk geometry with the same allocation records. */
         page.previous=start;
         page.accounting=true;
         Key group_low={start,0,0};
         Key group_high={start+page.chunk->length-1,UINT8_MAX,UINT64_MAX};
+        if (r->block_groups.logical) {
+            Key item={start,192,page.chunk->length};
+            rc=walk(r,r->block_groups,NULL,NULL,item,item,false,allocation_record,&page);
+            if(rc!=IFS_FS_OK)return rc;
+            if(!page.have_group)return IFS_FS_CORRUPT;
+        }
         rc=walk(r,root.tree,NULL,NULL,group_low,group_high,false,allocation_record,&page);
         if(rc!=IFS_FS_OK)return rc;
         if(!page.have_group || page.owned!=page.advertised)return IFS_FS_CORRUPT;
@@ -1592,7 +1597,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     /* Active tree logs need replay. Unsupported identity and layout features
      * cannot be inferred from a plausible CRC or the superblock signature. */
     if (le64(s + 96) || le64(s + 136) != 1 || (le64(s + 56) & ~UINT64_C(1)) ||
-        (le64(s + 188) & ~UINT64_C(0x77f)) || (le64(s + 180) & ~UINT64_C(3))) {
+        (le64(s + 188) & ~UINT64_C(0x77f)) || (le64(s + 180) & ~UINT64_C(11))) {
         rc = IFS_FS_UNSUPPORTED;
         goto done;
     }
@@ -1637,6 +1642,16 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     if (rc != IFS_FS_OK)
         goto done;
     r->checksums = root.tree;
+    if (le64(s + 180) & 8u) {
+        if (!(le64(s + 180) & 1u) || !r->implicit_holes) {
+            rc = IFS_FS_CORRUPT;
+            goto done;
+        }
+        rc = lookup_root(r, 11, &root);
+        if (rc != IFS_FS_OK)
+            goto done;
+        r->block_groups = root.tree;
+    }
     uint64_t fs_root = 5;
     if (le64(s + 188) & 2) { /* DEFAULT_SUBVOL: follow the recorded root-directory entry. */
         DirectorySearch d = {.match = "default", .length = 7};
