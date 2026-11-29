@@ -1,75 +1,66 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
-/*
- * Damaged-media safety check for the canonical BTRFS.so native analyser.
- * This uses a disposable regular image; it does not mount, format or alter
- * an external drive. The fake magic is deliberately insufficient to create
- * a valid checksummed Btrfs superblock.
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Fail-closed damaged-media regression against the actual Common V2
+ * provider. No legacy analyser, worker protocol or stage-file bridge.
  */
-#include "btrfs_native.h"
-
-#include <fcntl.h>
-#include <stdbool.h>
+#include <infiltratr/filesystem_module_v2.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-
-#define CHECK(expr) do { if (!(expr)) { \
-    fprintf(stderr, "Btrfs corruption regression failed at line %d: %s\\n", \
-            __LINE__, #expr); goto failed; } } while (0)
-
+extern const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void);
+static uint8_t image[256u*1024u],original[sizeof(image)];
+static unsigned writes,flushes;
+static int read_at(void *context,uint64_t at,void *out,uint32_t n)
+{
+    (void)context;
+    if(at%512u || n!=512u || at>sizeof(image) || n>sizeof(image)-at)return -1;
+    memcpy(out,image+(size_t)at,n);
+    return 0;
+}
+static int write_at(void *context,uint64_t at,const void *data,uint32_t n)
+{
+    (void)context;
+    if(at%512u || n!=512u || at>sizeof(image) || n>sizeof(image)-at)return -1;
+    ++writes;memcpy(image+(size_t)at,data,n);
+    return 0;
+}
+static int flush(void *context){(void)context;++flushes;return 0;}
+static void *alloc(void *context,size_t n){(void)context;return malloc(n);}
+static void release(void *context,void *p){(void)context;free(p);}
+#define CHECK(expr) do { if(!(expr)) { \
+    fprintf(stderr,"Btrfs Common V2 corruption line %d: %s\n",__LINE__,#expr); \
+    return 1; } } while(0)
 int main(void)
 {
-    char image[] = "/tmp/ifs-btrfs-image-XXXXXX";
-    char stage[] = "/tmp/ifs-btrfs-stage-XXXXXX";
-    char error[256] = {0};
-    char marker[sizeof("UNCHANGED")] = {0};
-    BtrfsAnalysis analysis = {0};
-    uint64_t commit_bytes = 0;
-    int image_fd = -1;
-    int stage_fd = -1;
-    int result = 1;
-
-    image_fd = mkstemp(image);
-    if (image_fd < 0)
-        goto failed;
-    stage_fd = mkstemp(stage);
-    if (stage_fd < 0)
-        goto failed;
-
-    CHECK(ftruncate(image_fd, 256 * 1024) == 0);
-    CHECK(!btrfs_probe(image));
-
-    /* A matching signature without a valid CRC must never be mutable. */
-    CHECK(pwrite(image_fd, "_BHRfS_M", 8, 65536 + 64) == 8);
-    CHECK(btrfs_probe(image));
-    CHECK(btrfs_analyse(image, &analysis, error, sizeof(error)) != 0);
-    btrfs_analysis_free(&analysis);
-    CHECK(btrfs_writer_preflight(image, error, sizeof(error)) != 0);
-    CHECK(btrfs_verify_layout(image, false, 0, error, sizeof(error)) != 0);
-
-    CHECK(pwrite(stage_fd, "UNCHANGED", sizeof(marker), 0) ==
-          (ssize_t)sizeof(marker));
-    CHECK(btrfs_build_stage(image, stage, false, 0, false,
-                            &commit_bytes, error, sizeof(error)) != 0);
-    CHECK(access(stage, F_OK) == 0);
-    CHECK(pread(stage_fd, marker, sizeof(marker), 0) ==
-          (ssize_t)sizeof(marker));
-    CHECK(memcmp(marker, "UNCHANGED", sizeof(marker)) == 0);
-
-    /* The rejected source must not be modified in place. */
-    CHECK(pread(image_fd, marker, 8, 65536 + 64) == 8);
-    CHECK(memcmp(marker, "_BHRfS_M", 8) == 0);
-    result = 0;
-
-failed:
-    btrfs_analysis_free(&analysis);
-    if (image_fd >= 0)
-        (void)close(image_fd);
-    if (stage_fd >= 0)
-        (void)close(stage_fd);
-    (void)unlink(image);
-    (void)unlink(stage);
-    return result;
+    const IfsFsModuleApiV2 *api=infiltrator_filesystem_api_v2();
+    CHECK(ifs_fs_api_v2_valid(api,"btrfs"));
+    const IfsFsCoreOpsV2 *core=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
+    const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
+    const IfsFsDefragOpsV2 *defrag=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
+    CHECK(core && core->probe && core->mount && core->write && vol && vol->repair &&
+          defrag && defrag->plan && defrag->execute && defrag->verify);
+    IfsFsHostRuntimeV2 host={.abi_version=IFS_FS_HOST_ABI_V2,.structure_bytes=sizeof(host),
+        .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,.volume_bytes=sizeof(image),
+        .logical_sector_bytes=512,.physical_sector_bytes=512,.maximum_transfer_bytes=512,
+        .context=image,.read_at=read_at,.write_at=write_at,.flush=flush,
+        .allocate=alloc,.release=release};
+    uint32_t variant=123;
+    CHECK(core->probe(&host,&variant)==IFS_FS_NOT_FOUND && !variant);
+    /* Matching magic without an authenticated superblock is insufficient
+     * even on an exclusive writable host. No write callback may be invoked. */
+    memcpy(image+65536u+64u,"_BHRfS_M",8);
+    memcpy(original,image,sizeof(image));
+    CHECK(core->probe(&host,&variant)==IFS_FS_CORRUPT && !variant);
+    IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
+    void *mount=NULL;
+    CHECK(core->mount(&host,&mount,&info)==IFS_FS_CORRUPT && !mount);
+    void *plan=NULL;
+    uint64_t moved=0,repairs=0;
+    CHECK(defrag->plan(mount,"/",0,&plan)!=IFS_FS_OK && !plan);
+    CHECK(defrag->execute(mount,plan,&moved)!=IFS_FS_OK && !moved);
+    CHECK(defrag->verify(mount,plan)!=IFS_FS_OK);
+    CHECK(vol->repair(mount,0,&repairs)!=IFS_FS_OK && !repairs);
+    CHECK(core->write(mount,"/bad",0,"X",1)!=IFS_FS_OK);
+    CHECK(!writes && !flushes && !memcmp(image,original,sizeof(image)));
+    return 0;
 }
