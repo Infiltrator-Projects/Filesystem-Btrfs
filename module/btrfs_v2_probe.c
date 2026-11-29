@@ -775,9 +775,19 @@ static int list_snapshot(void *handle,uint32_t index,IfsFsSnapshotV2 *out)
     Mount *m=acquire(handle);
     return m?finished(m,btrfs_reader_snapshot(m->reader,index,out)):IFS_FS_INVALID;
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static int create_snapshot(void *,const char *,uint64_t *);
+#endif
 static const IfsFsSnapshotOpsV2 snapshot_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(snapshot_ops),IFS_FS_GROUP_SNAPSHOTS,0u,
-        IFS_FS_SNAPSHOT_LIST},.list=list_snapshot
+        IFS_FS_SNAPSHOT_LIST
+#ifndef IFS_BTRFS_FIRMWARE
+        |IFS_FS_SNAPSHOT_CREATE
+#endif
+    },.list=list_snapshot,
+#ifndef IFS_BTRFS_FIRMWARE
+    .create=create_snapshot,
+#endif
 };
 #ifndef IFS_BTRFS_FIRMWARE
 static int allocation_map(void *handle,uint64_t first,IfsFsAllocationRangeV2 *out,
@@ -833,6 +843,13 @@ static int rename_entry(void *volume,const char *old_path,const char *new_path)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_rename(m->reader,old_path,new_path)) : rc;
+}
+static int create_snapshot(void *volume,const char *label,uint64_t *id)
+{
+    if(!id)return IFS_FS_INVALID;
+    *id=0;
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_create_snapshot(m->reader,label,id)) : rc;
 }
 static int remove_entry(void *volume,const char *path)
 {
