@@ -52,10 +52,16 @@ add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
 add_custom_target(btrfs-firmware DEPENDS "${BTRFS_FIRMWARE_ELF}")
 add_library(btrfs-driver SHARED native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
 add_dependencies(btrfs-driver btrfs-firmware)
-set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS "${BTRFS_FIRMWARE_ELF}")
+# Carry the full upstream licence in the distributed ELF itself so the
+# two-file installer contract remains identical for CMake and native RUN.
+set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS
+  "${BTRFS_FIRMWARE_ELF}" "${btrfs_zstd_SOURCE_DIR}/LICENSE")
 add_custom_command(TARGET btrfs-driver POST_BUILD
   COMMAND "${CMAKE_OBJCOPY}" --add-section ".infiltrator_boot=${BTRFS_FIRMWARE_ELF}"
-    --set-section-flags .infiltrator_boot=readonly "$<TARGET_FILE:btrfs-driver>" VERBATIM)
+    --set-section-flags .infiltrator_boot=readonly
+    --add-section ".infiltrator_license_zstd=${btrfs_zstd_SOURCE_DIR}/LICENSE"
+    --set-section-flags .infiltrator_license_zstd=readonly
+    "$<TARGET_FILE:btrfs-driver>" VERBATIM)
 set_target_properties(btrfs-driver PROPERTIES
   PREFIX "" OUTPUT_NAME "BTRFS" SUFFIX ".so"
   C_VISIBILITY_PRESET hidden)
@@ -131,7 +137,6 @@ if(BUILD_TESTING)
   add_test(NAME btrfs-v2-duplicate-directory-corruption
     COMMAND btrfs-duplicate-directory-test)
 endif()
-install(FILES "${btrfs_zstd_SOURCE_DIR}/LICENSE" DESTINATION share/doc/Filesystem-Btrfs RENAME LICENSE.zstd)
 install(TARGETS btrfs-driver LIBRARY DESTINATION /System/Filesystems)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/Btrfs.pdf"
   DESTINATION /System/Resources/Documentation
