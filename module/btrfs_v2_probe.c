@@ -350,7 +350,7 @@ static const IfsFsMetadataOpsV2 metadata_ops={
  * Disk layout follows Btrfs's packed tree structures; the existing CRC32C
  * implementation is shared with the production reader. No external mkfs.
  * Mixed block groups require tree nodes and sectors of the same size.
- * No RAID, snapshots, quotas, free-space tree or log replay. */
+ * Initial free-space records cover the unused portions of both chunks. */
 enum { FMT_SECTOR=4096u,FMT_NODE=FMT_SECTOR,FMT_SYSTEM=1048576u,
        FMT_SYSTEM_LEN=4194304u,FMT_MIXED=8388608u,FMT_MIXED_LEN=33554432u };
 #define FMT_RELOC (UINT64_MAX-8u)
@@ -445,10 +445,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     while (mirror_count < sizeof(mirrors)/sizeof(mirrors[0]) &&
            mirrors[mirror_count] <= total && sizeof(sb) <= total-mirrors[mirror_count])
         ++mirror_count;
-    const uint64_t owners[]={3u,1u,2u,4u,5u,7u,9u,FMT_RELOC};
+    const uint64_t owners[]={3u,1u,2u,4u,5u,7u,9u,10u,FMT_RELOC};
     const uint64_t addr[]={FMT_SYSTEM,FMT_MIXED,FMT_MIXED+FMT_NODE,
         FMT_MIXED+2u*FMT_NODE,FMT_MIXED+3u*FMT_NODE,
-        FMT_MIXED+4u*FMT_NODE,FMT_MIXED+5u*FMT_NODE,FMT_MIXED+6u*FMT_NODE};
+        FMT_MIXED+4u*FMT_NODE,FMT_MIXED+5u*FMT_NODE,FMT_MIXED+6u*FMT_NODE,
+        FMT_MIXED+7u*FMT_NODE};
     const unsigned trees=sizeof(owners)/sizeof(owners[0]);
     FormatLeaf *leaf=h->allocate(h->context,sizeof(*leaf));
     if(!leaf)return IFS_FS_NO_MEMORY;
@@ -524,6 +525,14 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
         if(owners[i]==9u) {
             ITEM(le64(ids+48u),251u,le64(ids+56u),8u);
             f64(v,5u);
+        } else if(owners[i]==10u) {
+            /* Each initial block group has one contiguous free run after
+             * the tree blocks. FREE_SPACE_EXTENT records carry no payload. */
+            ITEM(FMT_SYSTEM,198u,FMT_SYSTEM_LEN,8u);f32(v,1u);
+            ITEM(FMT_SYSTEM+FMT_NODE,199u,FMT_SYSTEM_LEN-FMT_NODE,0u);
+            const uint64_t occupied=(trees-1u)*FMT_NODE;
+            ITEM(FMT_MIXED,198u,FMT_MIXED_LEN,8u);f32(v,1u);
+            ITEM(FMT_MIXED+occupied,199u,FMT_MIXED_LEN-occupied,0u);
         } else if(owners[i]!=7u) {
             ITEM(256u,1u,0u,160u);inode_record(v,0u,now);
             ITEM(256u,12u,256u,12u);f16(v+8,2u);memcpy(v+10,"..",2u);
@@ -536,6 +545,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     f64(sb+112,total);f64(sb+120,trees*FMT_NODE);f64(sb+128,6u);f64(sb+136,1u);
     f32(sb+144,FMT_SECTOR);f32(sb+148,FMT_NODE);f32(sb+152,FMT_NODE);
     f32(sb+156,FMT_SECTOR);f32(sb+160,97u);f64(sb+164,1u);
+    f64(sb+180,3u); /* free-space tree present and current */
     f64(sb+188,0x106u); /* mixed groups, default subvol, skinny metadata */
     memcpy(sb+201,dev,sizeof(dev));memcpy(sb+299,label,strlen(label));
     f64(sb+555,UINT64_MAX);f64(sb+563,1u);
