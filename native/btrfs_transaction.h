@@ -567,3 +567,119 @@ done:
     tx_close(&tx);
     return rc;
 }
+
+/* Delete a single packed directory or inode-reference record. Hash
+ * collisions and multiple links in one directory share a single leaf item. */
+static int tx_unlink_record(BtrfsTransaction *tx,Key key,const char *name,size_t n,
+                            uint64_t inode,uint64_t sequence)
+{
+    uint8_t *leaf=tx->leaf[TX_FILE];uint32_t size;
+    uint8_t *p=tx_find(leaf,key,&size);
+    if(!p)return IFS_FS_CORRUPT;
+    unsigned header=key.type==12?10:30, match=0, at=0, length=0;
+    for(unsigned pos=0;pos<size;) {
+        if(size-pos<header)return IFS_FS_CORRUPT;
+        uint8_t *entry=p+pos;
+        unsigned namesize=le16(entry+(header==10?8:27));
+        if(!namesize || namesize>255 || namesize>size-pos-header ||
+           (header==30 && le16(entry+25)))return IFS_FS_CORRUPT;
+        if(namesize==n && !memcmp(entry+header,name,n)) {
+            if(++match!=1 || (header==10 ? le64(entry)!=sequence :
+                le64(entry)!=inode || entry[8]!=INODE_ITEM || le64(entry+9)))
+                return IFS_FS_CORRUPT;
+            at=pos;length=header+namesize;
+        }
+        pos+=header+namesize;
+    }
+    if(!match || (key.type==DIR_INDEX && length!=size))return IFS_FS_CORRUPT;
+    uint8_t *retained=NULL;
+    if(size!=length) {
+        retained=allocate(tx->r,size-length);
+        if(!retained)return IFS_FS_NO_MEMORY;
+        memcpy(retained,p,at);memcpy(retained+at,p+at+length,size-at-length);
+    }
+    btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,key.id,key.type,key.offset));
+    if(!retained)return IFS_FS_OK;
+    int rc=tx_insert(tx,TX_FILE,key,size-length,&p);
+    if(rc==IFS_FS_OK)memcpy(p,retained,size-length);
+    release(tx->r,retained);
+    return rc;
+}
+
+int btrfs_reader_remove(BtrfsReader *r,const char *path)
+{
+    if(!r || !path || *path!='/')return IFS_FS_INVALID;
+    const char *base=path;
+    for(const char *p=path;*p;++p)if(*p=='/')base=p+1;
+    size_t bytes=strlen(base),prefix=(size_t)(base-path);
+    if(!bytes || bytes>255 || (bytes==1 && *base=='.') ||
+       (bytes==2 && !memcmp(base,"..",2)))return IFS_FS_INVALID;
+    char *parent=allocate(r,prefix+1);
+    if(!parent)return IFS_FS_NO_MEMORY;
+    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
+    File dir;const char *name;size_t len;
+    int rc=resolve(r,parent,&dir,&name,&len);
+    release(r,parent);
+    if(rc!=IFS_FS_OK)return rc;
+    if(dir.tree.owner!=5 || dir.subvolume_stub || dir.inode.flags)return IFS_FS_UNSUPPORTED;
+    if((dir.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
+    DirectorySearch d={.match=base,.length=(uint32_t)bytes};
+    rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&d);
+    if(rc!=IFS_FS_OK || !d.found)return rc==IFS_FS_OK?IFS_FS_NOT_FOUND:rc;
+    if(d.location.type!=INODE_ITEM)return IFS_FS_UNSUPPORTED;
+    File f=dir;
+    rc=follow(r,&f,&d);
+    if(rc!=IFS_FS_OK)return rc;
+    if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r,0,true);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *leaf=tx.leaf[TX_FILE];uint32_t size;
+    uint8_t *item=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
+    if(!item || size!=160 || !le32(item+40)) {rc=IFS_FS_CORRUPT;goto done;}
+    uint32_t links=le32(item+40);
+    if((f.inode.mode&0170000u)==0040000u && (links!=1 || f.inode.size)) {
+        rc=IFS_FS_ACCESS;goto done;
+    }
+    Key keys[]={{dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,bytes)},
+                {dir.id,DIR_INDEX,d.sequence},{f.id,12,dir.id}};
+    for(unsigned i=0;i<3;++i) {
+        rc=tx_unlink_record(&tx,keys[i],base,bytes,f.id,d.sequence);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    if(links==1) {
+        for(uint32_t i=le32(leaf+96);i;--i) {
+            uint8_t *slot=leaf+101+25*(i-1);Key k=disk_key(slot);
+            if(k.id!=f.id)continue;
+            if(k.type==EXTENT_DATA) {
+                uint8_t *extent=leaf+101+le32(slot+17);
+                if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
+                if(extent[20]!=0) {
+                    if(k.offset || le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
+                    rc=tx_drop_file_allocation(&tx,f.id,extent);
+                    if(rc!=IFS_FS_OK)goto done;
+                }
+            } else if(k.type!=INODE_ITEM && k.type!=XATTR_ITEM) {
+                rc=IFS_FS_UNSUPPORTED;goto done;
+            }
+            btrfs_leaf_remove(leaf,i-1);
+        }
+    } else {
+        item=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
+        if(!item || size!=160 || le64(item+72)==UINT64_MAX){rc=IFS_FS_CORRUPT;goto done;}
+        infiltratr_store_le32(item+40,links-1);
+        infiltratr_store_le64(item+8,tx.generation);infiltratr_store_le64(item+72,le64(item+72)+1);
+        tx_store_time(item+124,(int64_t)tx.now);
+    }
+    item=tx_find(leaf,(Key){dir.id,INODE_ITEM,0},&size);
+    if(!item || size!=160 || le64(item+16)<2*bytes || le64(item+72)==UINT64_MAX) {
+        rc=IFS_FS_CORRUPT;goto done;
+    }
+    infiltratr_store_le64(item+16,le64(item+16)-2*bytes);infiltratr_store_le64(item+8,tx.generation);
+    infiltratr_store_le64(item+72,le64(item+72)+1);
+    tx_store_time(item+124,(int64_t)tx.now);tx_store_time(item+136,(int64_t)tx.now);
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
