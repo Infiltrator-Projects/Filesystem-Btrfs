@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev btrfs-progs cpio busybox-static
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev btrfs-progs cpio busybox-static zlib1g-dev liblzo2-dev libzstd-dev
       - name: Build and inspect portable DEB and source-first RUN
         run: |
           set -euo pipefail

@@ -5,6 +5,10 @@
  */
 #include "btrfs_leaf.h"
 #include "btrfs_sha256.h"
+#include "btrfs_encode.h"
+#define BTRFS_NO_COMPRESS (UINT64_C(1)<<3)
+#define BTRFS_COMPRESS (UINT64_C(1)<<11)
+#define BTRFS_COMPRESSION_FLAGS (BTRFS_NO_COMPRESS|BTRFS_COMPRESS)
 enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_CSUM, TX_UUID, TX_COUNT };
 typedef struct {
     BtrfsReader *r;
@@ -390,6 +394,39 @@ static int tx_append_record(BtrfsTransaction *tx,Key key,uint32_t extra,uint8_t 
     return rc;
 }
 
+/* Native compression property values are the same bytes used by Linux
+ * btrfs property set. A requested codec is a policy, not a promise that
+ * incompressible data will consume additional disk space. */
+static const char compression_key[]="btrfs.compression";
+static int tx_compression_value(const void *data,uint32_t bytes)
+{
+    if(!bytes)return 0;
+    if(bytes==4 && !memcmp(data,"zlib",4))return 1;
+    if(bytes==3 && !memcmp(data,"lzo",3))return 2;
+    if(bytes==4 && !memcmp(data,"zstd",4))return 3;
+    if((bytes==2 && !memcmp(data,"no",2)) ||
+       (bytes==4 && !memcmp(data,"none",4)))return 0;
+    return -1;
+}
+static int tx_file_compression(BtrfsReader *r,File file,unsigned *codec)
+{
+    *codec=0;
+    if(!(file.inode.flags&BTRFS_COMPRESS))return IFS_FS_OK;
+    if(file.inode.flags&BTRFS_NO_COMPRESS)return IFS_FS_CORRUPT;
+    char value[4];
+    XattrSearch search={.key=compression_key,.key_length=sizeof(compression_key)-1,
+        .data=value,.capacity=sizeof(value)};
+    Key item={file.id,XATTR_ITEM,
+        btrfs_name_hash((const uint8_t*)compression_key,sizeof(compression_key)-1)};
+    int rc=walk(r,file.tree,NULL,NULL,item,item,false,xattr_item,&search);
+    if(rc!=IFS_FS_OK)return rc==IFS_FS_NO_SPACE?IFS_FS_CORRUPT:rc;
+    if(!search.found){*codec=1;return IFS_FS_OK;}
+    int policy=tx_compression_value(value,search.bytes);
+    if(policy<=0)return IFS_FS_CORRUPT;
+    *codec=(unsigned)policy;
+    return IFS_FS_OK;
+}
+
 static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const char *target,
                           const File *linked)
 {
@@ -413,7 +450,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((dir.inode.mode & 0170000u)!=0040000u)return IFS_FS_INVALID;
-    if(dir.subvolume_stub || dir.tree.owner!=5 || dir.inode.flags)return IFS_FS_UNSUPPORTED;
+    if(dir.subvolume_stub || dir.tree.owner!=5 || (dir.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
     DirectorySearch existing={.match=base,.length=(uint32_t)n};
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&existing);
     if(rc!=IFS_FS_OK || existing.found)return rc!=IFS_FS_OK?rc:IFS_FS_EXISTS;
@@ -422,6 +459,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE], *v;
     uint64_t id=256,index=2;
+    uint8_t inherited[4];uint32_t inherited_bytes=0;
     for(unsigned i=0;i<le32(leaf+96);++i) {
         Key k=disk_key(leaf+101+25*i);
         if(k.id>=256 && k.id<=UINT64_MAX-255 && k.id>id)id=k.id;
@@ -431,7 +469,28 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
         }
         /* Inherited ACLs and security policies need their own metadata
          * items in the same transaction. Preserve them on such parents. */
-        if(!linked && k.id==dir.id && k.type==XATTR_ITEM){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(!linked && k.id==dir.id && k.type==XATTR_ITEM) {
+            uint8_t *slot=leaf+101+25*i;
+            uint32_t size=le32(slot+21);
+            const uint8_t *prop=leaf+101+le32(slot+17);
+            /* Do not silently omit inherited ACLs or another security
+             * policy. The sole currently supported inherited xattr is
+             * the native compression property. */
+            if(size<30 || prop[29]!=8 || le16(prop+27)!=sizeof(compression_key)-1 ||
+               le16(prop+25)>sizeof(inherited) ||
+               size!=30u+le16(prop+27)+le16(prop+25) ||
+               memcmp(prop+30,compression_key,sizeof(compression_key)-1) ||
+               k.offset!=btrfs_name_hash((const uint8_t*)compression_key,sizeof(compression_key)-1)) {
+                rc=IFS_FS_UNSUPPORTED;goto done;
+            }
+            if(type!=IFS_FS_ENTRY_LINK) {
+                inherited_bytes=le16(prop+25);
+                if(tx_compression_value(prop+30+sizeof(compression_key)-1,inherited_bytes)<0) {
+                    rc=IFS_FS_CORRUPT;goto done;
+                }
+                memcpy(inherited,prop+30+sizeof(compression_key)-1,inherited_bytes);
+            }
+        }
     }
     Key dirkey={dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,n)};
     uint32_t size;
@@ -465,9 +524,20 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
         infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
             (0040755u|(dir.inode.mode&02000u)):0100644u);
         infiltratr_store_le64(v+72,1);
+        if(type!=IFS_FS_ENTRY_LINK)infiltratr_store_le64(v+64,dir.inode.flags&BTRFS_COMPRESSION_FLAGS);
         for(unsigned i=0;i<4;++i) {
             infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
             infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+        }
+        if(inherited_bytes) {
+            const uint32_t nkey=sizeof(compression_key)-1;
+            rc=tx_insert(&tx,TX_FILE,(Key){id,XATTR_ITEM,
+                btrfs_name_hash((const uint8_t*)compression_key,nkey)},30+nkey+inherited_bytes,&v);
+            if(rc!=IFS_FS_OK)goto done;
+            infiltratr_store_le64(v+17,tx.generation);
+            infiltratr_store_le16(v+25,(uint16_t)inherited_bytes);
+            infiltratr_store_le16(v+27,(uint16_t)nkey);v[29]=8;
+            memcpy(v+30,compression_key,nkey);memcpy(v+30+nkey,inherited,inherited_bytes);
         }
         if(target) {
             rc=tx_insert(&tx,TX_FILE,(Key){id,EXTENT_DATA,0},21+(uint32_t)target_bytes,&v);
@@ -523,11 +593,12 @@ int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
     return tx_create_name(r,path,mode==0100000u?IFS_FS_ENTRY_FILE:IFS_FS_ENTRY_LINK,NULL,&f);
 }
 
-static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t offset)
+static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t offset,
+                                  uint32_t logical,uint32_t disk_offset,uint32_t bytes,
+                                  unsigned codec,const uint8_t *data)
 {
     BtrfsReader *r=tx->r;
-    uint32_t bytes=tx->data_bytes;
-    uint64_t at=tx->fresh+tx->trees*(uint64_t)r->node;
+    uint64_t at=tx->fresh+tx->trees*(uint64_t)r->node+disk_offset;
     uint8_t *p;
     int rc=tx_insert(tx,TX_EXTENT,(Key){at,168,bytes},53,&p);
     if(rc!=IFS_FS_OK)return rc;
@@ -540,18 +611,52 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
     rc=tx_insert(tx,TX_CSUM,(Key){UINT64_MAX-9,EXTENT_CSUM,at},sectors*width,&p);
     if(rc!=IFS_FS_OK)return rc;
     for(uint32_t i=0;i<sectors;++i)
-        btrfs_digest(r->checksum_type,tx->data+(size_t)i*r->sector,r->sector,p+i*width);
+        btrfs_digest(r->checksum_type,data+(size_t)i*r->sector,r->sector,p+i*width);
     rc=tx_insert(tx,TX_FILE,(Key){inode,EXTENT_DATA,offset},53,&p);
     if(rc!=IFS_FS_OK)return rc;
-    infiltratr_store_le64(p,tx->generation);infiltratr_store_le64(p+8,bytes);
-    p[20]=1;infiltratr_store_le64(p+21,at);infiltratr_store_le64(p+29,bytes);
-    infiltratr_store_le64(p+45,bytes);
+    infiltratr_store_le64(p,tx->generation);infiltratr_store_le64(p+8,logical);
+    p[16]=(uint8_t)codec;p[20]=1;infiltratr_store_le64(p+21,at);infiltratr_store_le64(p+29,bytes);
+    infiltratr_store_le64(p+45,logical);
+    if(codec==2 || codec==3)infiltratr_store_le64(tx->super+188,
+        le64(tx->super+188)|(codec==2?UINT64_C(8):UINT64_C(16)));
     uint32_t size;
     p=tx_find(tx->leaf[TX_EXTENT],(Key){tx->chunk->logical,192,tx->chunk->length},&size);
     if(!p || size!=24 || bytes>tx->chunk->length-le64(p) ||
        bytes>r->total-tx->used)return IFS_FS_CORRUPT;
     infiltratr_store_le64(p,le64(p)+bytes);tx->used+=bytes;
     return IFS_FS_OK;
+}
+
+/* Pack each at-most-128KiB logical compression unit into the reserved
+ * contiguous write buffer. Physical allocation records and checksums use
+ * the sector-rounded encoded length, while file items retain logical size. */
+static int tx_write_data_extents(BtrfsTransaction *tx,uint64_t inode,uint64_t offset,
+                                 unsigned codec)
+{
+    BtrfsReader *r=tx->r;
+    uint32_t logical=tx->data_bytes;
+    if(!codec || logical<=r->sector)
+        return tx_add_file_allocation(tx,inode,offset,logical,0,logical,0,tx->data);
+    uint8_t *packed=allocate(r,logical);
+    if(!packed)return IFS_FS_NO_MEMORY;
+    uint32_t used=0;
+    int rc=IFS_FS_OK;
+    for(uint32_t pos=0;pos<logical;) {
+        uint32_t amount=logical-pos;
+        if(amount>128u*1024u)amount=128u*1024u;
+        uint32_t stored=0;
+        rc=btrfs_encode_extent(r,codec,tx->data+pos,amount,packed+used,&stored);
+        if(rc!=IFS_FS_OK)break;
+        unsigned actual=stored?codec:0;
+        if(!stored){stored=amount;memcpy(packed+used,tx->data+pos,amount);}
+        rc=tx_add_file_allocation(tx,inode,offset+pos,amount,used,stored,actual,packed+used);
+        if(rc!=IFS_FS_OK)break;
+        pos+=amount;used+=stored;
+    }
+    if(rc==IFS_FS_OK) {
+        release(r,tx->data);tx->data=packed;tx->data_bytes=used;
+    } else release(r,packed);
+    return rc;
 }
 
 /* Checksum records can span adjacent allocations. Split boundary items
@@ -680,7 +785,7 @@ static int tx_insert_slice(BtrfsTransaction *tx,Key key,const uint8_t old[53],
  * Inline files use the existing conversion path; unsupported allocation
  * layouts are rejected before the publication routine can write anything. */
 static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
-                            const void *source,uint32_t bytes,bool truncate)
+                            const void *source,uint32_t bytes,bool truncate,unsigned codec)
 {
     uint64_t end=offset+bytes, start=offset-offset%r->sector;
     if(end>UINT64_MAX-(r->sector-1u))return IFS_FS_UNSUPPORTED;
@@ -788,7 +893,7 @@ static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
         hole[20]=1;infiltratr_store_le64(hole+45,start-previous);
     }
     if(span) {
-        rc=tx_add_file_allocation(&tx,file.id,start);
+        rc=tx_write_data_extents(&tx,file.id,start,codec);
         if(rc!=IFS_FS_OK)goto done;
     }
     if(truncate && !shrinking && !r->implicit_holes) {
@@ -831,14 +936,19 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     if(file.inode.flags & ((1u<<2)|(1u<<6)))return IFS_FS_ACCESS;
     if((file.inode.flags & (1u<<7)) && (truncate || offset!=file.inode.size))
         return IFS_FS_ACCESS;
-    if(file.inode.flags & ~UINT64_C(0x80))return IFS_FS_UNSUPPORTED;
+    if(file.inode.flags & ~(UINT64_C(0x80)|BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
+    unsigned codec=0;
+    if(!relocate) {
+        rc=tx_file_compression(r,file,&codec);
+        if(rc!=IFS_FS_OK)return rc;
+    }
     if(!planning && ((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE)))return IFS_FS_ACCESS;
     if(!relocate && ((!truncate && !bytes) || (truncate && offset==file.inode.size)))return IFS_FS_OK;
     uint64_t end=offset+bytes;
     if(!relocate && !planning && (truncate || bytes) &&
        (file.inode.size>=r->sector || end>=r->sector)) {
-        rc=tx_change_window(r,file,offset,source,bytes,truncate);
+        rc=tx_change_window(r,file,offset,source,bytes,truncate,codec);
         /* The legacy whole-file path remains necessary for inline extents.
          * Only an explicit unsupported result can select it: I/O failures
          * must never trigger a second publication attempt. */
@@ -888,7 +998,7 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     }
     if(rc==IFS_FS_OK && allocated) {
         tx.data=plain;plain=NULL;
-        rc=tx_add_file_allocation(&tx,file.id,0);
+        rc=tx_write_data_extents(&tx,file.id,0,codec);
     } else if(rc==IFS_FS_OK && size) {
         uint8_t *extent;
         rc=tx_insert(&tx,TX_FILE,key,21+(uint32_t)size,&extent);
@@ -1031,7 +1141,7 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
     int rc=resolve(r,parent,&dir,&name,&len);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
-    if(dir.tree.owner!=5 || dir.subvolume_stub || dir.inode.flags)return IFS_FS_UNSUPPORTED;
+    if(dir.tree.owner!=5 || dir.subvolume_stub || (dir.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
     if((dir.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
     DirectorySearch d={.match=base,.length=(uint32_t)bytes};
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&d);
@@ -1118,7 +1228,7 @@ static int tx_path(BtrfsReader *r,const char *path,TxPath *out)
     if(rc!=IFS_FS_OK)return rc;
     if((out->parent.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
     if(out->parent.tree.owner!=5 || out->parent.subvolume_stub ||
-       out->parent.inode.flags)return IFS_FS_UNSUPPORTED;
+       (out->parent.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
     out->name=name;out->length=length;
     out->entry=(DirectorySearch){.match=name,.length=(uint32_t)length};
     return range(r,out->parent.tree,out->parent.id,DIR_INDEX,dir_item,&out->entry);
@@ -1256,7 +1366,10 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     size_t n=strlen(key);
     if(!n || n>255 || bytes>UINT16_MAX)return IFS_FS_INVALID;
     bool access=!strcmp(key,"system.posix_acl_access"), def=!strcmp(key,"system.posix_acl_default");
-    if(!access && !def && !(n>5 && !memcmp(key,"user.",5)) &&
+    bool property=!strcmp(key,compression_key);
+    int policy=property?tx_compression_value(data,bytes):0;
+    if(property && policy<0)return IFS_FS_INVALID;
+    if(!access && !def && !property && !(n>5 && !memcmp(key,"user.",5)) &&
        !(n>8 && !memcmp(key,"trusted.",8)) && !(n>9 && !memcmp(key,"security.",9)))
         return IFS_FS_UNSUPPORTED;
     File f;const char *name;size_t length;
@@ -1265,6 +1378,8 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
     uint32_t mode=f.inode.mode;
+    if(property && ((mode&0170000u)!=0100000u && (mode&0170000u)!=0040000u))return IFS_FS_INVALID;
+    if(property && (f.inode.flags&3u))return IFS_FS_UNSUPPORTED;
     if(access || def) {
         if(!data || (def && (mode&0170000u)!=0040000u) || (mode&0170000u)==0120000u)
             return IFS_FS_INVALID;
@@ -1292,7 +1407,7 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     }
     if(flags==1 && remove){rc=IFS_FS_EXISTS;goto done;}
     if(flags==2 && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
-    uint32_t keep=size-remove,append=30+(uint32_t)n+bytes;
+    uint32_t keep=size-remove,append=property && !bytes?0:30+(uint32_t)n+bytes;
     if(keep+append>r->node-126){rc=IFS_FS_NO_SPACE;goto done;}
     uint8_t *saved=keep?allocate(r,keep):NULL;
     if(keep && !saved){rc=IFS_FS_NO_MEMORY;goto done;}
@@ -1301,17 +1416,27 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
         memcpy(saved+at,p+at+remove,keep-at);
     }
     if(p)btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,hash.id,hash.type,hash.offset));
-    rc=tx_insert(&tx,TX_FILE,hash,keep+append,&p);
+    if(keep+append)rc=tx_insert(&tx,TX_FILE,hash,keep+append,&p);
+    else rc=IFS_FS_OK;
     if(rc==IFS_FS_OK && keep)memcpy(p,saved,keep);
     release(r,saved);
     if(rc!=IFS_FS_OK)goto done;
-    p+=keep;
-    infiltratr_store_le64(p+17,tx.generation);infiltratr_store_le16(p+25,(uint16_t)bytes);
-    infiltratr_store_le16(p+27,(uint16_t)n);p[29]=8;
-    memcpy(p+30,key,n);if(bytes)memcpy(p+30+n,data,bytes);
+    if(append) {
+        p+=keep;
+        infiltratr_store_le64(p+17,tx.generation);infiltratr_store_le16(p+25,(uint16_t)bytes);
+        infiltratr_store_le16(p+27,(uint16_t)n);p[29]=8;
+        memcpy(p+30,key,n);if(bytes)memcpy(p+30+n,data,bytes);
+    }
     p=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
     if(!p || size!=160 || le64(p+72)==UINT64_MAX){rc=IFS_FS_CORRUPT;goto done;}
     if(access)infiltratr_store_le32(p+52,mode);
+    if(property) {
+        uint64_t flags=le64(p+64)&~BTRFS_COMPRESSION_FLAGS;
+        if(bytes)flags|=policy?BTRFS_COMPRESS:BTRFS_NO_COMPRESS;
+        infiltratr_store_le64(p+64,flags);
+        if(policy==2 || policy==3)infiltratr_store_le64(tx.super+188,
+            le64(tx.super+188)|(policy==2?UINT64_C(8):UINT64_C(16)));
+    }
     infiltratr_store_le64(p+8,tx.generation);infiltratr_store_le64(p+72,le64(p+72)+1);
     tx_store_time(p+124,(int64_t)tx.now);
     rc=tx_publish(&tx);

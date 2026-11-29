@@ -5,6 +5,10 @@ project(FilesystemBtrfs VERSION ${FILESYSTEM_VERSION} LANGUAGES C)
 include(CTest)
 include(FetchContent)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+find_library(BTRFS_LZO_ENCODER NAMES lzo2 REQUIRED)
+find_library(BTRFS_ZSTD_ENCODER NAMES zstd REQUIRED)
+find_path(BTRFS_LZO_INCLUDE NAMES lzo/lzo1x.h REQUIRED)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -75,7 +79,9 @@ target_include_directories(btrfs-driver PRIVATE
   "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
   "${CMAKE_CURRENT_SOURCE_DIR}/native"
   "${infiltratr_common_SOURCE_DIR}/include")
-target_link_libraries(btrfs-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto)
+target_include_directories(btrfs-driver PRIVATE "${BTRFS_LZO_INCLUDE}")
+target_link_libraries(btrfs-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto
+  ZLIB::ZLIB "${BTRFS_LZO_ENCODER}" "${BTRFS_ZSTD_ENCODER}")
 
 if(BUILD_TESTING)
   add_executable(btrfs-readonly-media tests/test_readonly_media.c)
@@ -132,6 +138,9 @@ if(BUILD_TESTING)
     "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
     "${CMAKE_CURRENT_SOURCE_DIR}/native"
     "${infiltratr_common_SOURCE_DIR}/include")
+  target_include_directories(btrfs-duplicate-directory-test PRIVATE "${BTRFS_LZO_INCLUDE}")
+  target_link_libraries(btrfs-duplicate-directory-test PRIVATE ZLIB::ZLIB
+    "${BTRFS_LZO_ENCODER}" "${BTRFS_ZSTD_ENCODER}")
   target_compile_options(btrfs-duplicate-directory-test PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME btrfs-v2-duplicate-directory-corruption

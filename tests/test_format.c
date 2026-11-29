@@ -174,6 +174,36 @@ int main(int argc,char **argv)
         CHECK(snprintf(path,sizeof(path),"/file-%02u",i)>0);
         CHECK(core->remove(mount,path)==IFS_FS_OK);
     }
+    /* Canonical codec framing must survive independent btrfs check and
+     * the native reader; verify actual physical allocation savings. */
+    const IfsFsMetadataOpsV2 *meta=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
+    CHECK(meta && meta->set_xattr && meta->get_xattr);
+    CHECK(core->create(mount,"/compressed",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    static uint8_t compressible[65536],decoded[65536];
+    memset(compressible,'Q',sizeof(compressible));
+    const char *codecs[]={"zlib","lzo","zstd"};
+    for(unsigned i=0;i<3;++i) {
+        CHECK(meta->set_xattr(mount,"/compressed","btrfs.compression",
+                              codecs[i],(uint32_t)strlen(codecs[i]),0)==IFS_FS_OK);
+        CHECK(snprintf(path,sizeof(path),"/compressed/%s",codecs[i])>0);
+        CHECK(core->create(mount,path,IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        char property[4];uint32_t property_bytes=0;
+        CHECK(meta->get_xattr(mount,path,"btrfs.compression",property,sizeof(property),
+                              &property_bytes)==IFS_FS_OK &&
+              property_bytes==strlen(codecs[i]) && !memcmp(property,codecs[i],property_bytes));
+        CHECK(vol->query(mount,&info)==IFS_FS_OK);free_before=info.free_bytes;
+        CHECK(core->write(mount,path,0,compressible,sizeof(compressible))==IFS_FS_OK);
+        CHECK(vol->query(mount,&info)==IFS_FS_OK && info.free_bytes<=free_before &&
+              free_before-info.free_bytes<32768);
+        CHECK(core->read(mount,path,0,decoded,sizeof(decoded))==IFS_FS_OK &&
+              !memcmp(compressible,decoded,sizeof(decoded)));
+        CHECK(core->write(mount,path,8197,patch,sizeof(patch))==IFS_FS_OK);
+        CHECK(core->read(mount,path,0,decoded,sizeof(decoded))==IFS_FS_OK);
+        CHECK(!memcmp(decoded,compressible,8197) &&
+              !memcmp(decoded+8197,patch,sizeof(patch)) &&
+              !memcmp(decoded+8197+sizeof(patch),compressible+8197+sizeof(patch),
+                      sizeof(decoded)-8197-sizeof(patch)));
+    }
     CHECK(core->unmount(mount)==IFS_FS_OK);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK && mount);
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK &&

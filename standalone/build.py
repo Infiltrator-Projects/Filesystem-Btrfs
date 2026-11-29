@@ -31,7 +31,8 @@ def run(args):
 
 def install_deps():
     packages = ("build-essential", "binutils", "cmake", "git", "pkg-config",
-                "libssl-dev", "libsqlite3-dev", "dpkg-dev", "btrfs-progs")
+                "libssl-dev", "libsqlite3-dev", "dpkg-dev", "btrfs-progs",
+                "zlib1g-dev", "liblzo2-dev", "libzstd-dev")
     missing = [p for p in packages if subprocess.run(
         ["dpkg-query", "-W", "-f=$" + "{Status}", p], capture_output=True,
         text=True).stdout.strip() != "install ok installed"]
@@ -81,7 +82,8 @@ def dependencies(module):
     mapping = {"libc.so.6": None, "libpthread.so.0": None, "libm.so.6": None,
                "ld-linux-x86-64.so.2": None, "libcrypto.so.3": "libssl3t64 | libssl3",
                "libsqlite3.so.0": "libsqlite3-0", "libstdc++.so.6": "libstdc++6",
-               "libgcc_s.so.1": "libgcc-s1"}
+               "libgcc_s.so.1": "libgcc-s1", "libz.so.1": "zlib1g",
+               "liblzo2.so.2": "liblzo2-2", "libzstd.so.1": "libzstd1"}
     if libs - set(mapping):
         raise RuntimeError("Unexpected external filesystem runtime dependencies: " +
                            repr(sorted(libs - set(mapping))))
