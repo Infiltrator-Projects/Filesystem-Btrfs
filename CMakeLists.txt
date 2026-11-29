@@ -68,33 +68,10 @@ target_link_options(btrfs-driver PRIVATE
 target_include_directories(btrfs-driver PRIVATE
   "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
   "${CMAKE_CURRENT_SOURCE_DIR}/native"
-  "${CMAKE_CURRENT_SOURCE_DIR}/compat"
   "${infiltratr_common_SOURCE_DIR}/include")
 target_link_libraries(btrfs-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto)
 
 if(BUILD_TESTING)
-  add_library(btrfs-legacy-test-support SHARED
-    native/btrfs_native.c native/btrfs_checksum.c native/btrfs_worker.c
-    compat/legacy_services.c module/btrfs_module.c
-    fixtures/btrfs_codec.c module/btrfs_fixture_bridge.c)
-  set_source_files_properties(native/btrfs_worker.c PROPERTIES
-    COMPILE_DEFINITIONS "main=ifs_btrfs_worker_main")
-  set_source_files_properties(fixtures/btrfs_codec.c PROPERTIES
-    COMPILE_DEFINITIONS "ldtm_raw_btrfs=ifs_btrfs_raw_fixture")
-  target_compile_definitions(btrfs-legacy-test-support PRIVATE
-    _GNU_SOURCE _FILE_OFFSET_BITS=64)
-  target_compile_options(btrfs-legacy-test-support PRIVATE
-    -Wall -Wextra -Wpedantic -Werror)
-  target_include_directories(btrfs-legacy-test-support PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/native"
-    "${CMAKE_CURRENT_SOURCE_DIR}/compat"
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/include"
-    "${CMAKE_CURRENT_BINARY_DIR}"
-    "${infiltratr_common_SOURCE_DIR}/include")
-  target_link_libraries(btrfs-legacy-test-support PRIVATE
-    InfiltratrCommon::Common OpenSSL::Crypto)
-
   add_executable(btrfs-readonly-media tests/test_readonly_media.c)
   target_include_directories(btrfs-readonly-media PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
   target_compile_options(btrfs-readonly-media PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -133,13 +110,11 @@ if(BUILD_TESTING)
   add_executable(btrfs-native-corruption-test
     tests/test_btrfs_native_corruption.c)
   target_include_directories(btrfs-native-corruption-test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/native")
-  target_compile_definitions(btrfs-native-corruption-test PRIVATE
-    _POSIX_C_SOURCE=200809L)
+    "${infiltratr_common_SOURCE_DIR}/include")
   target_compile_options(btrfs-native-corruption-test PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(btrfs-native-corruption-test PRIVATE
-    btrfs-legacy-test-support)
+    btrfs-driver InfiltratrCommon::Common)
   add_test(NAME btrfs-damaged-media-fail-closed
     COMMAND btrfs-native-corruption-test)
   # Test the very same native directory decoder compiled into both V2
