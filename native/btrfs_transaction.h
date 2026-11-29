@@ -14,7 +14,10 @@ typedef struct {
     unsigned trees;
     uint32_t data_bytes;
     uint8_t *data;
-    bool snapshot, planning;
+    bool snapshot, planning, compact_only;
+    uint32_t file_capacity, old_count, child_count;
+    uint8_t *old_index, *children;
+    uint64_t children_at;
     uint8_t *chunk_leaf;
     uint64_t chunk_address, resize_bytes;
 } BtrfsTransaction;
@@ -30,7 +33,9 @@ static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
 }
 static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
 {
-    return btrfs_leaf_insert(tx->leaf[tree],tx->r->node,key.id,key.type,key.offset,size,out);
+    uint32_t capacity=tree==TX_FILE?tx->file_capacity:tx->r->node;
+    if(size>tx->r->node-126)return IFS_FS_NO_SPACE;
+    return btrfs_leaf_insert(tx->leaf[tree],capacity,key.id,key.type,key.offset,size,out);
 }
 static void tx_close(BtrfsTransaction *tx)
 {
@@ -38,10 +43,54 @@ static void tx_close(BtrfsTransaction *tx)
     release(tx->r,tx->super);
     release(tx->r,tx->data);
     release(tx->r,tx->chunk_leaf);
+    release(tx->r,tx->old_index);release(tx->r,tx->children);
 }
+/* Keep the transaction's editable file records in key order. The disk
+ * serializer below repartitions them into real nodes before publication. */
+static int tx_collect_files(BtrfsTransaction *tx)
+{
+    BtrfsReader *r=tx->r;
+    uint8_t *original=tx->leaf[TX_FILE];
+    uint32_t children=tx->old[TX_FILE].level?le32(original+96):0;
+    if(!children && tx->old[TX_FILE].level)return IFS_FS_CORRUPT;
+    tx->file_capacity=(children+3u)*r->node;
+    uint8_t *flat=allocate(r,tx->file_capacity);
+    if(!flat)return IFS_FS_NO_MEMORY;
+    memcpy(flat,original,101);flat[100]=0;infiltratr_store_le32(flat+96,0);
+    int rc=IFS_FS_OK;
+    for(uint32_t i=0;i<(children?children:1);++i) {
+        uint8_t *source=original;
+        uint32_t count=le32(original+96);
+        if(children) {
+            const uint8_t *slot=original+101+33*i;
+            Key first=disk_key(slot),limit;
+            Tree t={le64(slot+17),le64(slot+25),5,0};
+            if(t.generation>tx->old[TX_FILE].generation){rc=IFS_FS_CORRUPT;break;}
+            if(i+1<children)limit=disk_key(slot+33);
+            rc=load_node(r,t,&first,i+1<children?&limit:NULL,&source,&count);
+            if(rc!=IFS_FS_OK)break;
+            if(le64(source+88)!=5)rc=IFS_FS_UNSUPPORTED;
+        }
+        for(uint32_t j=0;rc==IFS_FS_OK && j<count;++j) {
+            uint8_t *slot=source+101+25*j,*dest;Key k=disk_key(slot);
+            uint32_t bytes=le32(slot+21);
+            rc=btrfs_leaf_insert(flat,tx->file_capacity,k.id,k.type,k.offset,bytes,&dest);
+            if(rc==IFS_FS_OK)memcpy(dest,source+101+le32(slot+17),bytes);
+        }
+        if(children)release(r,source);
+        if(rc!=IFS_FS_OK)break;
+    }
+    if(rc!=IFS_FS_OK){release(r,flat);return rc;}
+    tx->leaf[TX_FILE]=flat;
+    if(children){tx->old_index=original;tx->old_count=children;}
+    else release(r,original);
+    return IFS_FS_OK;
+}
+
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
+    tx->file_capacity=r->node;
     tx->trees=tx->snapshot?TX_COUNT:change_csum?TX_UUID:TX_CSUM;
     tx->used=r->used;
     tx->data_bytes=data_bytes;
@@ -76,9 +125,14 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         tx->old[TX_UUID]=uuid.tree;
     }
     for(unsigned i=0;i<tx->trees;++i) {
-        if(tx->old[i].level)return IFS_FS_UNSUPPORTED;
+        if(tx->old[i].level && (i!=TX_FILE || tx->old[i].level!=1 ||
+           tx->snapshot || tx->compact_only))return IFS_FS_UNSUPPORTED;
         uint32_t n;
         rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    if(!tx->snapshot && !tx->compact_only) {
+        rc=tx_collect_files(tx);
         if(rc!=IFS_FS_OK)return rc;
     }
     uint8_t *roots=tx->leaf[TX_ROOT];
@@ -99,6 +153,11 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
             uint64_t at=tx->old[j].logical;
             if(at<m->logical || at-m->logical>=m->length ||
                r->node>m->length-(at-m->logical))contains=false;
+        }
+        for(unsigned j=0;contains && j<tx->old_count;++j) {
+            uint64_t at=le64(tx->old_index+101+33*j+17);
+            if(at<m->logical || at-m->logical>=m->length || r->node>m->length-(at-m->logical))
+                contains=false;
         }
         const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
         for(unsigned j=0;j<2;++j)
@@ -137,14 +196,14 @@ static int tx_move_roots(BtrfsTransaction *tx)
         uint64_t at=tx->fresh+i*(uint64_t)r->node;
         Tree old=tx->old[i];
         uint32_t size;
-        Key key={old.logical,169,0};
+        Key key={old.logical,169,old.level};
         uint8_t *ref=tx_find(tx->leaf[TX_EXTENT],key,&size);
         if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=old.generation ||
            le64(ref+16)!=2 || ref[24]!=176 || le64(ref+25)!=old.owner ||
            le64(tx->leaf[i]+88)!=old.owner)return IFS_FS_UNSUPPORTED;
         uint32_t index=btrfs_slot_index(tx->leaf[TX_EXTENT],key.id,key.type,key.offset);
         btrfs_leaf_remove(tx->leaf[TX_EXTENT],index);
-        int rc=tx_insert(tx,TX_EXTENT,(Key){at,169,0},33,&ref);
+        int rc=tx_insert(tx,TX_EXTENT,(Key){at,169,tx->leaf[i][100]},33,&ref);
         if(rc!=IFS_FS_OK)return rc;
         infiltratr_store_le64(ref,1); infiltratr_store_le64(ref+8,tx->generation);
         infiltratr_store_le64(ref+16,2);ref[24]=176;infiltratr_store_le64(ref+25,old.owner);
@@ -155,6 +214,8 @@ static int tx_move_roots(BtrfsTransaction *tx)
             infiltratr_store_le64(item+239,tx->generation);
             infiltratr_store_le64(item+176,at);
             if(i==TX_FILE) {
+                item[238]=tx->leaf[i][100];
+                infiltratr_store_le64(item+192,(tx->child_count+1u)*(uint64_t)r->node);
                 infiltratr_store_le64(item+295,tx->generation);
                 infiltratr_store_le64(item+327,tx->now/1000000000);
                 infiltratr_store_le32(item+335,(uint32_t)(tx->now%1000000000));
@@ -203,12 +264,20 @@ static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
     return IFS_FS_OK;
 }
 
+#include "btrfs_file_tree.h"
+
 static int tx_publish(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
-    int rc=tx_move_roots(tx);
+    int rc=tx_pack_files(tx);
+    if(rc==IFS_FS_OK)rc=tx_move_roots(tx);
     if(rc==IFS_FS_OK)rc=tx_group_free_runs(tx,tx->chunk);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
+    if(tx->child_count) {
+        uint64_t physical=tx->chunk->physical[0]+(tx->children_at-tx->chunk->logical);
+        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->children,tx->child_count*r->node);
+        if(rc!=IFS_FS_OK)return rc;
+    }
     if(tx->chunk_leaf) {
         uint64_t physical;
         rc=physical_copy(r,tx->chunk_address,r->node,2,0,&physical);
@@ -297,7 +366,7 @@ static int tx_publish(BtrfsTransaction *tx)
         r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,0};
     r->generation=tx->generation;
     r->roots=(Tree){tx->fresh,tx->generation,1,0};
-    r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,5,0};
+    r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,5,tx->leaf[TX_FILE][100]};
     r->free_space=(Tree){tx->fresh+TX_FREE*(uint64_t)r->node,tx->generation,10,0};
     r->stale=false;
     return IFS_FS_OK;
@@ -1441,7 +1510,7 @@ int btrfs_reader_verify_plan(BtrfsReader *r,const BtrfsPlan *plan)
 int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
 {
     if(!r || flags || id<256 || id>UINT64_MAX-255)return IFS_FS_INVALID;
-    BtrfsTransaction tx={0};
+    BtrfsTransaction tx={.compact_only=true};
     int rc=tx_open(&tx,r,0,true);
     uint8_t *restored=NULL;
     if(rc!=IFS_FS_OK)goto done;
