@@ -453,20 +453,66 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
     return IFS_FS_OK;
 }
 
+/* Checksum records can span adjacent allocations. Split boundary items
+ * without losing digests belonging to either neighbour. Work backwards so
+ * removing slots cannot invalidate the index of the next item to inspect. */
+static int tx_drop_checksums(BtrfsTransaction *tx,uint64_t at,uint64_t bytes)
+{
+    BtrfsReader *r=tx->r;
+    uint8_t *leaf=tx->leaf[TX_CSUM];
+    unsigned width=btrfs_digest_size(r->checksum_type);
+    uint64_t end=at+bytes;
+    for(uint32_t i=le32(leaf+96);i>0;--i) {
+        uint8_t *slot=leaf+101+25*(i-1);
+        Key key=disk_key(slot);
+        if(key.id!=UINT64_MAX-9 || key.type!=EXTENT_CSUM || key.offset>=end)continue;
+        uint32_t size=le32(slot+21);
+        if(!width || !size || size%width || key.offset%r->sector)return IFS_FS_CORRUPT;
+        uint64_t span=(uint64_t)(size/width)*r->sector;
+        if(span>UINT64_MAX-key.offset)return IFS_FS_CORRUPT;
+        uint64_t stop=key.offset+span;
+        if(stop<=at)continue;
+        uint32_t left=key.offset<at?(uint32_t)((at-key.offset)/r->sector)*width:0;
+        uint32_t right=stop>end?(uint32_t)((stop-end)/r->sector)*width:0;
+        uint8_t *keep=left+right?allocate(r,left+right):NULL;
+        if(left+right && !keep)return IFS_FS_NO_MEMORY;
+        uint8_t *data=leaf+101+le32(slot+17);
+        if(left)memcpy(keep,data,left);
+        if(right)memcpy(keep+left,data+size-right,right);
+        btrfs_leaf_remove(leaf,i-1);
+        int rc=IFS_FS_OK;
+        if(left) {
+            rc=tx_insert(tx,TX_CSUM,key,left,&data);
+            if(rc==IFS_FS_OK)memcpy(data,keep,left);
+        }
+        if(right && rc==IFS_FS_OK) {
+            key.offset=end;
+            rc=tx_insert(tx,TX_CSUM,key,right,&data);
+            if(rc==IFS_FS_OK)memcpy(data,keep+left,right);
+        }
+        release(r,keep);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    return IFS_FS_OK;
+}
 /* Free a complete, privately owned data allocation. A reflected or sliced
  * extent can keep its data and checksums while another inode references it. */
-static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t inode,const uint8_t *extent)
+static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t inode,uint64_t file_offset,const uint8_t *extent)
 {
     BtrfsReader *r=tx->r;
     uint64_t at=le64(extent+21),bytes=le64(extent+29);
-    if(!bytes || at%r->sector || bytes%r->sector || le64(extent+37) ||
-       le64(extent+45)!=bytes || le64(extent+8)!=bytes || extent[16] || extent[17] ||
-       le16(extent+18) || extent[20]!=1)return IFS_FS_UNSUPPORTED;
+    uint64_t delta=le64(extent+37),logical=le64(extent+45),ram=le64(extent+8);
+    if(!at)return !bytes && !delta && extent[20]==1 ? IFS_FS_OK : IFS_FS_CORRUPT;
+    if(!bytes || at%r->sector || bytes%r->sector || !logical || logical%r->sector ||
+       delta%r->sector || delta>ram || logical>ram-delta || (!extent[16] && ram!=bytes))
+        return IFS_FS_CORRUPT;
+    if(extent[16]>3 || extent[17] || le16(extent+18) ||
+       (extent[20]!=1 && extent[20]!=2))return IFS_FS_UNSUPPORTED;
     if(at<tx->chunk->logical || at-tx->chunk->logical>=tx->chunk->length ||
        bytes>tx->chunk->length-(at-tx->chunk->logical))return IFS_FS_UNSUPPORTED;
     uint32_t size;
     Key key={at,168,bytes};
-    uint8_t *allocs=tx->leaf[TX_EXTENT],*csums=tx->leaf[TX_CSUM];
+    uint8_t *allocs=tx->leaf[TX_EXTENT];
     uint8_t *ref=tx_find(allocs,key,&size);
     if(!ref)return IFS_FS_CORRUPT;
     if(size<53 || (size-24)%29 || le64(ref+16)!=1 || !le64(ref))
@@ -476,7 +522,7 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t 
     for(uint32_t pos=24;pos<size;pos+=29) {
         if(ref[pos]!=178 || !le32(ref+pos+25))return IFS_FS_UNSUPPORTED;
         inline_refs+=le32(ref+pos+25);
-        if(le64(ref+pos+1)==owner && le64(ref+pos+9)==inode && !le64(ref+pos+17)) {
+        if(le64(ref+pos+1)==owner && le64(ref+pos+9)==inode && le64(ref+pos+17)==file_offset-delta) {
             if(match)return IFS_FS_CORRUPT;
             match=pos;
         }
@@ -499,11 +545,8 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t 
         release(r,remaining);
         return rc;
     }
-    unsigned width=btrfs_digest_size(r->checksum_type);
-    Key ckey={UINT64_MAX-9,EXTENT_CSUM,at};
-    if(!tx_find(csums,ckey,&size) || size/width!=bytes/r->sector || size%width)
-        return IFS_FS_UNSUPPORTED;
-    btrfs_leaf_remove(csums,btrfs_slot_index(csums,ckey.id,ckey.type,ckey.offset));
+    int rc=tx_drop_checksums(tx,at,bytes);
+    if(rc!=IFS_FS_OK)return rc;
     btrfs_leaf_remove(allocs,btrfs_slot_index(allocs,key.id,key.type,key.offset));
     uint8_t *group=tx_find(allocs,(Key){tx->chunk->logical,192,tx->chunk->length},&size);
     if(!group || size!=24 || bytes>le64(group) || bytes>tx->used)return IFS_FS_CORRUPT;
@@ -544,26 +587,11 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
     uint8_t *leaf=tx.leaf[TX_FILE];
     Key key={file.id,EXTENT_DATA,0};
     uint32_t index=btrfs_slot_index(leaf,key.id,key.type,key.offset), count=le32(leaf+96);
-    bool has_extent=false;
-    uint8_t *regular=NULL;
-    if(index<count) {
-        uint8_t *slot=leaf+101+25*index;
-        Key actual=disk_key(slot);
-        if(actual.id==file.id && actual.type==EXTENT_DATA) {
-            uint32_t length=le32(slot+21);
-            uint8_t *extent=leaf+101+le32(slot+17);
-            if(actual.offset || length<21) { rc=IFS_FS_UNSUPPORTED;goto done; }
-            if(extent[20]==0) {
-                if(le64(extent+8)!=file.inode.size){rc=IFS_FS_CORRUPT;goto done;}
-            } else if(extent[20]==1 && length==53) {
-                regular=extent;
-            } else { rc=IFS_FS_UNSUPPORTED;goto done; }
-            if(index+1<count) {
-                Key next=disk_key(slot+25);
-                if(next.id==file.id && next.type==EXTENT_DATA){rc=IFS_FS_UNSUPPORTED;goto done;}
-            }
-            has_extent=true;
-        }
+    uint32_t stop=index;
+    while(stop<count) {
+        Key actual=disk_key(leaf+101+25*stop);
+        if(actual.id!=file.id || actual.type!=EXTENT_DATA)break;
+        ++stop;
     }
     size_t buffer_bytes=allocated?(size_t)allocated:(size_t)size;
     uint8_t *plain=buffer_bytes?allocate(r,buffer_bytes):NULL;
@@ -574,8 +602,18 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
         if(keep)rc=read_contents(r,&file,0,plain,keep);
         if(rc==IFS_FS_OK && !truncate)memcpy(plain+offset,source,bytes);
     }
-    if(rc==IFS_FS_OK && regular)rc=tx_drop_file_allocation(&tx,5,file.id,regular);
-    if(rc==IFS_FS_OK && has_extent)btrfs_leaf_remove(leaf,index);
+    while(rc==IFS_FS_OK && stop>index) {
+        uint8_t *slot=leaf+101+25*(--stop);
+        Key old=disk_key(slot);
+        uint32_t extent_bytes=le32(slot+21);
+        uint8_t *extent=leaf+101+le32(slot+17);
+        if(extent_bytes<21)rc=IFS_FS_CORRUPT;
+        else if(!extent[20]) {
+            if(old.offset || le64(extent+8)!=file.inode.size)rc=IFS_FS_CORRUPT;
+        } else if(extent_bytes!=53)rc=IFS_FS_CORRUPT;
+        else rc=tx_drop_file_allocation(&tx,5,file.id,old.offset,extent);
+        if(rc==IFS_FS_OK)btrfs_leaf_remove(leaf,stop);
+    }
     if(rc==IFS_FS_OK && allocated) {
         tx.data=plain;plain=NULL;
         rc=tx_add_file_allocation(&tx,file.id);
@@ -745,8 +783,8 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
                 uint8_t *extent=leaf+101+le32(slot+17);
                 if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
                 if(extent[20]!=0) {
-                    if(k.offset || le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
-                    rc=tx_drop_file_allocation(&tx,5,f.id,extent);
+                    if(le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
+                    rc=tx_drop_file_allocation(&tx,5,f.id,k.offset,extent);
                     if(rc!=IFS_FS_OK)goto done;
                 }
             } else if(k.type!=INODE_ITEM && k.type!=XATTR_ITEM) {
@@ -1204,9 +1242,9 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
         uint8_t *extent=snapshot+101+le32(slot+17);
         if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
         if(!extent[20])continue;
-        if(le32(slot+21)!=53 || k.offset){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
         if(!le64(extent+21) && !le64(extent+29) && extent[20]==1)continue;
-        rc=tx_drop_file_allocation(&tx,id,k.id,extent);
+        rc=tx_drop_file_allocation(&tx,id,k.id,k.offset,extent);
         if(rc!=IFS_FS_OK)goto done;
     }
     Key meta={tree.logical,169,0};
