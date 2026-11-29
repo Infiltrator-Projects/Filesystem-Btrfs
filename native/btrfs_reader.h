@@ -17,6 +17,7 @@ bool btrfs_reader_stale(const BtrfsReader *);
 bool btrfs_reader_same_device(const BtrfsReader *,const BtrfsReader *);
 int btrfs_reader_set_metadata(BtrfsReader *,const char *,const IfsFsMetadataV2 *);
 int btrfs_reader_change_data(BtrfsReader *,const char *,uint64_t,const void *,uint32_t,bool);
+int btrfs_reader_delete_snapshot(BtrfsReader *,uint64_t);
 int btrfs_reader_create_snapshot(BtrfsReader *,const char *,uint64_t *);
 int btrfs_reader_set_xattr(BtrfsReader *,const char *,const char *,const void *,uint32_t,uint32_t);
 int btrfs_reader_hardlink(BtrfsReader *,const char *,const char *);
