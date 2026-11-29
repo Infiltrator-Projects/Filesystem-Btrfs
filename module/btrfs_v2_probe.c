@@ -351,6 +351,7 @@ static int get_acl(void *handle,const char *path,void *data,uint32_t capacity,ui
         IFS_FS_INVALID;
 }
 #ifndef IFS_BTRFS_FIRMWARE
+static int set_metadata(void *,const char *,const IfsFsMetadataV2 *);
 static int create_symlink(void *,const char *,const char *);
 #endif
 static const IfsFsMetadataOpsV2 metadata_ops={
@@ -358,11 +359,11 @@ static const IfsFsMetadataOpsV2 metadata_ops={
              IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|
              IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL
 #ifndef IFS_BTRFS_FIRMWARE
-             |IFS_FS_META_SYMLINK
+             |IFS_FS_META_SYMLINK|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_MODE
 #endif
     },
 #ifndef IFS_BTRFS_FIRMWARE
-    .symlink=create_symlink,
+    .symlink=create_symlink,.set=set_metadata,
 #endif
     .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr,.get_acl=get_acl
 };
@@ -789,6 +790,11 @@ static int create_entry(void *volume,const char *path,uint32_t type)
 {
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_create(m->reader,path,type,NULL)) : rc;
+}
+static int set_metadata(void *volume,const char *path,const IfsFsMetadataV2 *update)
+{
+    int rc; Mount *m=begin_tree_change(volume,&rc);
+    return m ? finish_tree_change(m,btrfs_reader_set_metadata(m->reader,path,update)) : rc;
 }
 static int create_symlink(void *volume,const char *path,const char *target)
 {

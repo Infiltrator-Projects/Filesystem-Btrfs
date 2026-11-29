@@ -327,6 +327,12 @@ static int inode_time(const uint8_t *p,int64_t *out)
 {
     const int64_t second=(int64_t)le64(p);const uint32_t nanosecond=le32(p+8);
     const int64_t scale=INT64_C(1000000000);
+    if(second==INT64_MIN/scale-1 && nanosecond<1000000000u) {
+        int64_t threshold=scale+INT64_MIN%scale;
+        if(nanosecond<threshold)return IFS_FS_CORRUPT;
+        *out=INT64_MIN+((int64_t)nanosecond-threshold);
+        return IFS_FS_OK;
+    }
     if(nanosecond>=1000000000u || second>INT64_MAX/scale ||
        second<INT64_MIN/scale)return IFS_FS_CORRUPT;
     int64_t value=second*scale;

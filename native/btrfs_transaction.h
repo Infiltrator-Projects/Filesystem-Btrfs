@@ -518,3 +518,52 @@ done:
     tx_close(&tx);
     return rc;
 }
+
+static void tx_store_time(uint8_t *field,int64_t ns)
+{
+    const int64_t scale=INT64_C(1000000000);
+    int64_t seconds=ns/scale, remainder=ns%scale;
+    if(remainder<0) { --seconds;remainder+=scale; }
+    infiltratr_store_le64(field,(uint64_t)seconds);
+    infiltratr_store_le32(field+8,(uint32_t)remainder);
+}
+int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadataV2 *update)
+{
+    if(!r || !update || update->structure_bytes<sizeof(*update) ||
+       !update->mask || (update->mask&~IFS_FS_METADATA_ALL))return IFS_FS_INVALID;
+    if(update->mask&IFS_FS_METADATA_ATTRIBUTES)return IFS_FS_UNSUPPORTED;
+    File f;const char *name;size_t length;
+    int rc=resolve(r,path,&f,&name,&length);
+    if(rc!=IFS_FS_OK)return rc;
+    if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    if(update->mask&IFS_FS_METADATA_MODE) {
+        uint32_t type=update->mode&0170000u;
+        if((update->mode&~0177777u) || (type && type!=(f.inode.mode&0170000u)))
+            return IFS_FS_INVALID;
+        /* An extended ACL needs its group mask updated with chmod. */
+        uint32_t bytes;
+        rc=btrfs_reader_get_acl(r,path,NULL,0,&bytes);
+        if(rc==IFS_FS_OK || rc==IFS_FS_NO_SPACE)return IFS_FS_UNSUPPORTED;
+        if(rc!=IFS_FS_NOT_FOUND)return rc;
+    }
+    BtrfsTransaction tx={0};
+    rc=tx_open(&tx,r,0,false);
+    if(rc!=IFS_FS_OK)goto done;
+    uint32_t size;
+    uint8_t *item=tx_find(tx.leaf[TX_FILE],(Key){f.id,INODE_ITEM,0},&size);
+    if(!item || size!=160 || le64(item+72)==UINT64_MAX) {rc=IFS_FS_CORRUPT;goto done;}
+    if(update->mask&IFS_FS_METADATA_CREATED)tx_store_time(item+148,update->created_ns);
+    if(update->mask&IFS_FS_METADATA_MODIFIED)tx_store_time(item+136,update->modified_ns);
+    if(update->mask&IFS_FS_METADATA_ACCESSED)tx_store_time(item+112,update->accessed_ns);
+    if(update->mask&IFS_FS_METADATA_CHANGED)tx_store_time(item+124,update->changed_ns);
+    if(update->mask&IFS_FS_METADATA_MODE)
+        infiltratr_store_le32(item+52,(f.inode.mode&0170000u)|(update->mode&07777u));
+    if(update->mask&IFS_FS_METADATA_OWNER)infiltratr_store_le32(item+44,update->owner);
+    if(update->mask&IFS_FS_METADATA_GROUP)infiltratr_store_le32(item+48,update->group);
+    infiltratr_store_le64(item+8,tx.generation);infiltratr_store_le64(item+72,le64(item+72)+1);
+    rc=tx_publish(&tx);
+done:
+    tx_close(&tx);
+    return rc;
+}
