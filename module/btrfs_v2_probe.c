@@ -10,6 +10,7 @@ __attribute__((used, retain, section(".ifsmeta"))) static const char ifs_btrfs_v
     "IFS-MODULE:btrfs:common2";
 
 #include "btrfs_reader.h"
+#include "btrfs_leaf.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -359,7 +360,6 @@ enum { FMT_SECTOR=4096u,FMT_NODE=FMT_SECTOR,FMT_SYSTEM=1048576u,
 #define FMT_RELOC (UINT64_MAX-8u)
 typedef struct {
     uint8_t raw[FMT_NODE];
-    uint32_t count,cursor;
 } FormatLeaf;
 static atomic_flag format_gate=ATOMIC_FLAG_INIT;
 static void f16(uint8_t *p,uint32_t x)
@@ -377,7 +377,7 @@ static int fwrite_at(const IfsFsHostRuntimeV2 *h,uint64_t at,const void *p,uint3
 }
 static void leaf_begin(FormatLeaf *leaf,const uint8_t *ids,uint64_t address,uint64_t owner)
 {
-    memset(leaf,0,sizeof(*leaf));leaf->cursor=FMT_NODE;
+    memset(leaf,0,sizeof(*leaf));
     memcpy(leaf->raw+32,ids,16u);f64(leaf->raw+48,address);
     f64(leaf->raw+56,(UINT64_C(1)<<56)|1u);
     memcpy(leaf->raw+64,ids+32,16u);
@@ -388,23 +388,12 @@ static void leaf_begin(FormatLeaf *leaf,const uint8_t *ids,uint64_t address,uint
 static uint8_t *leaf_item(FormatLeaf *leaf,uint64_t object,uint8_t type,
                           uint64_t offset,uint32_t bytes)
 {
-    if(bytes>leaf->cursor || leaf->cursor-bytes<101u+25u*(leaf->count+1u))
-        return NULL;
-    if(leaf->count) {
-        const uint8_t *prev=leaf->raw+101u+25u*(leaf->count-1u);
-        const uint64_t po=le64(prev),pf=le64(prev+9);
-        if(object<po || (object==po && (type<prev[8] ||
-           (type==prev[8] && offset<=pf))))return NULL;
-    }
-    leaf->cursor-=bytes;
-    uint8_t *slot=leaf->raw+101u+25u*leaf->count++;
-    fkey(slot,object,type,offset);f32(slot+17,leaf->cursor-101u);
-    f32(slot+21,bytes);
-    return leaf->raw+leaf->cursor;
+    uint8_t *payload=NULL;
+    return btrfs_leaf_insert(leaf->raw,FMT_NODE,object,type,offset,bytes,&payload)==IFS_FS_OK
+        ? payload : NULL;
 }
 static int leaf_commit(const IfsFsHostRuntimeV2 *h,FormatLeaf *leaf)
 {
-    f32(leaf->raw+96,leaf->count);
     f32(leaf->raw,btrfs_crc32c(leaf->raw+32,FMT_NODE-32u));
     return fwrite_at(h,le64(leaf->raw+48),leaf->raw,FMT_NODE);
 }
