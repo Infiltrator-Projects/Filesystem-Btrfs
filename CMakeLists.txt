@@ -18,6 +18,19 @@ FetchContent_Declare(btrfs_zstd
   GIT_TAG f8745da6ff1ad1e7bab384bd1f9d742439278e99
   SOURCE_SUBDIR decoder-source-only)
 FetchContent_MakeAvailable(infiltratr_common btrfs_zstd)
+# The pinned decoder has an uninitialized blockProperties_t declaration
+# in ZSTD_decompressFrame. Initialize its output storage explicitly rather
+# than suppressing GCC's diagnostics in either the firmware or hosted build.
+# Apply the small source correction only to the fetched build dependency.
+set(BTRFS_ZSTD_DECODER "${btrfs_zstd_SOURCE_DIR}/lib/decompress/zstd_decompress.c")
+file(READ "${BTRFS_ZSTD_DECODER}" BTRFS_ZSTD_CODE)
+if(BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties;")
+  string(REPLACE "blockProperties_t blockProperties;"
+    "blockProperties_t blockProperties = {0};" BTRFS_ZSTD_CODE "${BTRFS_ZSTD_CODE}")
+  file(WRITE "${BTRFS_ZSTD_DECODER}" "${BTRFS_ZSTD_CODE}")
+elseif(NOT BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties =")
+  message(FATAL_ERROR "Pinned Zstandard decoder no longer matches the audited initialization fix")
+endif()
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
   "#define LD_VERSION \"${PROJECT_VERSION}\"\n")
@@ -32,6 +45,7 @@ add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
   COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/firmware"
   DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c module/btrfs_v2_probe.c
+    "${BTRFS_ZSTD_DECODER}"
     native/btrfs_leaf.h native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_blake2.h native/btrfs_checksum.c
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)
