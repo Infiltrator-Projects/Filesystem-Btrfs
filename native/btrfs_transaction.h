@@ -265,14 +265,32 @@ static int tx_publish(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
-int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type,const char *target)
+static int tx_append_record(BtrfsTransaction *tx,Key key,uint32_t extra,uint8_t **out)
+{
+    uint8_t *leaf=tx->leaf[TX_FILE];
+    uint32_t old;
+    uint8_t *p=tx_find(leaf,key,&old);
+    if(!p)return tx_insert(tx,TX_FILE,key,extra,out);
+    if(extra>tx->r->node-old)return IFS_FS_NO_SPACE;
+    uint8_t *saved=allocate(tx->r,old);
+    if(!saved)return IFS_FS_NO_MEMORY;
+    memcpy(saved,p,old);
+    btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,key.id,key.type,key.offset));
+    int rc=tx_insert(tx,TX_FILE,key,old+extra,&p);
+    if(rc==IFS_FS_OK) { memcpy(p,saved,old);*out=p+old; }
+    release(tx->r,saved);
+    return rc;
+}
+
+static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const char *target,
+                          const File *linked)
 {
     if(!r || !path || *path!='/')return IFS_FS_INVALID;
     size_t target_bytes=target?strlen(target):0;
-    if(type==IFS_FS_ENTRY_LINK) {
+    if(type==IFS_FS_ENTRY_LINK && !linked) {
         if(!target_bytes || target_bytes>=4096 || target_bytes>r->node-147u)
             return IFS_FS_INVALID;
-    } else if(target || (type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY))
+    } else if(target || (!linked && type!=IFS_FS_ENTRY_FILE && type!=IFS_FS_ENTRY_DIRECTORY))
         return IFS_FS_UNSUPPORTED;
     const char *base=path;
     for(const char *c=path;*c;++c)if(*c=='/')base=c+1;
@@ -305,39 +323,59 @@ int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type,const char
         }
         /* Inherited ACLs and security policies need their own metadata
          * items in the same transaction. Preserve them on such parents. */
-        if(k.id==dir.id && k.type==XATTR_ITEM){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(!linked && k.id==dir.id && k.type==XATTR_ITEM){rc=IFS_FS_UNSUPPORTED;goto done;}
     }
-    if(id>=UINT64_MAX-255){rc=IFS_FS_NO_SPACE;goto done;}
-    ++id;
     Key dirkey={dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,n)};
     uint32_t size;
-    if(tx_find(leaf,dirkey,&size)){rc=IFS_FS_UNSUPPORTED;goto done;}
-    rc=tx_insert(&tx,TX_FILE,(Key){id,INODE_ITEM,0},160,&v);
-    if(rc!=IFS_FS_OK)goto done;
-    infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,tx.generation);
-    infiltratr_store_le32(v+40,1);infiltratr_store_le32(v+44,dir.inode.uid);
-    infiltratr_store_le32(v+48,dir.inode.gid);
-    infiltratr_store_le64(v+16,target_bytes);infiltratr_store_le64(v+24,target_bytes);
-    infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
-        (0040755u|(dir.inode.mode&02000u)):0100644u);
-    infiltratr_store_le64(v+72,1);
-    for(unsigned i=0;i<4;++i) {
-        infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
-        infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+    uint8_t *bucket=tx_find(leaf,dirkey,&size);
+    if(bucket) {
+        DirectorySearch search={.match=base,.length=(uint32_t)n};
+        rc=dir_item(r,dirkey,bucket,size,&search);
+        if(rc!=IFS_FS_OK || search.found){rc=IFS_FS_CORRUPT;goto done;}
     }
-    if(target) {
-        rc=tx_insert(&tx,TX_FILE,(Key){id,EXTENT_DATA,0},21+(uint32_t)target_bytes,&v);
+    if(linked) {
+        id=linked->id;
+        v=tx_find(leaf,(Key){id,INODE_ITEM,0},&size);
+        if(!v || size!=160 || !le32(v+40) || le64(v+72)==UINT64_MAX) {
+            rc=IFS_FS_CORRUPT;goto done;
+        }
+        if(le32(v+40)>=65535){rc=IFS_FS_NO_SPACE;goto done;}
+        infiltratr_store_le32(v+40,le32(v+40)+1);
+        infiltratr_store_le64(v+72,le64(v+72)+1);
+        infiltratr_store_le64(v+8,tx.generation);
+        infiltratr_store_le64(v+124,tx.now/1000000000);
+        infiltratr_store_le32(v+132,(uint32_t)(tx.now%1000000000));
+    } else {
+        if(id>=UINT64_MAX-255){rc=IFS_FS_NO_SPACE;goto done;}
+        ++id;
+        rc=tx_insert(&tx,TX_FILE,(Key){id,INODE_ITEM,0},160,&v);
         if(rc!=IFS_FS_OK)goto done;
-        infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,target_bytes);
-        memcpy(v+21,target,target_bytes);
+        infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,tx.generation);
+        infiltratr_store_le32(v+40,1);infiltratr_store_le32(v+44,dir.inode.uid);
+        infiltratr_store_le32(v+48,dir.inode.gid);
+        infiltratr_store_le64(v+16,target_bytes);infiltratr_store_le64(v+24,target_bytes);
+        infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
+            (0040755u|(dir.inode.mode&02000u)):0100644u);
+        infiltratr_store_le64(v+72,1);
+        for(unsigned i=0;i<4;++i) {
+            infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
+            infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
+        }
+        if(target) {
+            rc=tx_insert(&tx,TX_FILE,(Key){id,EXTENT_DATA,0},21+(uint32_t)target_bytes,&v);
+            if(rc!=IFS_FS_OK)goto done;
+            infiltratr_store_le64(v,tx.generation);infiltratr_store_le64(v+8,target_bytes);
+            memcpy(v+21,target,target_bytes);
+        }
     }
-    rc=tx_insert(&tx,TX_FILE,(Key){id,12,dir.id},10+(uint32_t)n,&v);
+    rc=tx_append_record(&tx,(Key){id,12,dir.id},10+(uint32_t)n,&v);
     if(rc!=IFS_FS_OK)goto done;
     infiltratr_store_le64(v,index);infiltratr_store_le16(v+8,(uint16_t)n);
     memcpy(v+10,base,n);
     Key keys[]={dirkey,{dir.id,DIR_INDEX,index}};
     for(unsigned i=0;i<2;++i) {
-        rc=tx_insert(&tx,TX_FILE,keys[i],30+(uint32_t)n,&v);
+        rc=i ? tx_insert(&tx,TX_FILE,keys[i],30+(uint32_t)n,&v) :
+               tx_append_record(&tx,keys[i],30+(uint32_t)n,&v);
         if(rc!=IFS_FS_OK)goto done;
         infiltratr_store_le64(v,id);v[8]=INODE_ITEM;
         infiltratr_store_le64(v+17,tx.generation);infiltratr_store_le16(v+27,(uint16_t)n);
@@ -358,6 +396,23 @@ int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type,const char
 done:
     tx_close(&tx);
     return rc;
+}
+
+int btrfs_reader_create(BtrfsReader *r,const char *path,uint32_t type,const char *target)
+{
+    return tx_create_name(r,path,type,target,NULL);
+}
+int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
+{
+    if(!r)return IFS_FS_INVALID;
+    File f;const char *name;size_t n;
+    int rc=resolve(r,existing,&f,&name,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    if(f.tree.owner!=5 || f.subvolume_stub || f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))
+        return IFS_FS_ACCESS;
+    uint32_t mode=f.inode.mode&0170000u;
+    if(mode!=0100000u && mode!=0120000u)return IFS_FS_UNSUPPORTED;
+    return tx_create_name(r,path,mode==0100000u?IFS_FS_ENTRY_FILE:IFS_FS_ENTRY_LINK,NULL,&f);
 }
 
 static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode)
