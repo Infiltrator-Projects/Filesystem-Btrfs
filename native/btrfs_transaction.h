@@ -1413,7 +1413,10 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
 {
     if(!out || !r || !path)return IFS_FS_INVALID;
     *out=NULL;
-    if(policy || r->files.level || r->files.owner!=5)return IFS_FS_UNSUPPORTED;
+    /* The normal transaction path already collects and repacks level-one
+     * file trees. Permit those trees for planning and execution as well;
+     * tx_open still validates every child and the allocation backrefs. */
+    if(policy || r->files.level>1 || r->files.owner!=5)return IFS_FS_UNSUPPORTED;
     File target;const char *name;size_t n;
     int rc=resolve(r,path,&target,&name,&n);
     if(rc!=IFS_FS_OK)return rc;
@@ -1427,6 +1430,10 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
     if(rc!=IFS_FS_OK){tx_close(&tx);return rc;}
     uint8_t *leaf=tx.leaf[TX_FILE];
     uint32_t count=le32(leaf+96);
+    /* Keep the variable-sized plan allocation within the host size_t domain. */
+    if((uint64_t)count*sizeof(Relocation)>SIZE_MAX-sizeof(BtrfsPlan)) {
+        tx_close(&tx);return IFS_FS_NO_MEMORY;
+    }
     BtrfsPlan *plan=allocate(r,sizeof(*plan)+(size_t)count*sizeof(Relocation));
     if(!plan){tx_close(&tx);return IFS_FS_NO_MEMORY;}
     *plan=(BtrfsPlan){.generation=r->generation};
