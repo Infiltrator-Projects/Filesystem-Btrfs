@@ -717,19 +717,25 @@ static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
         if(n<21){rc=IFS_FS_CORRUPT;goto done;}
         if(!p[20]){rc=IFS_FS_UNSUPPORTED;goto done;}
         if(n!=53 || p[20]>2){rc=IFS_FS_CORRUPT;goto done;}
-        if(p[16] || p[17] || le16(p+18)){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(p[16]>3 || p[17] || le16(p+18)){rc=IFS_FS_UNSUPPORTED;goto done;}
         uint64_t len=le64(p+45),delta=le64(p+37),disk=le64(p+21),
                  allocated=le64(p+29),ram=le64(p+8);
         if(!len || len%r->sector || k.offset%r->sector ||
            k.offset<previous || (!r->implicit_holes && k.offset!=previous) ||
            len>UINT64_MAX-k.offset) {rc=IFS_FS_CORRUPT;goto done;}
         if(disk) {
+            /* Compressed allocations describe logical slices of their
+             * decoded RAM extent, not slices of the encoded disk bytes.
+             * Keep the encoded allocation and its checksums referenced
+             * by retained bookends; the replacement window is independent. */
             if(disk%r->sector || allocated%r->sector || delta%r->sector ||
-               !allocated || ram!=allocated || delta>allocated ||
-               len>allocated-delta || allocated>UINT64_MAX-disk) {
+               !allocated || !ram || delta>ram || len>ram-delta ||
+               allocated>UINT64_MAX-disk ||
+               (!p[16] && ram!=allocated) ||
+               (p[16] && (p[20]!=1 || ram>128u*1024u || allocated>128u*1024u))) {
                 rc=IFS_FS_CORRUPT;goto done;
             }
-        } else if(allocated || delta || p[20]!=1) {
+        } else if(allocated || delta || p[16] || p[20]!=1) {
             rc=IFS_FS_CORRUPT;goto done;
         }
         previous=k.offset+len;
