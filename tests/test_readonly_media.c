@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include <infiltratr/filesystem_module_v2.h>
+#include <stdbool.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -92,12 +93,13 @@ int main(int argc, char **argv)
     const IfsFsModuleApiV2 *api = fn();
     CHECK(ifs_fs_api_v2_valid(api, "btrfs"));
     const IfsFsDefragOpsV2 *defrag=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
-    CHECK((api->runtime_profiles&IFS_FS_PROFILE_HOSTED)?
-          (defrag && defrag->header.capabilities==IFS_FS_DEFRAG_MAP &&
-           defrag->map && !defrag->plan):!defrag);
+    const bool hosted=(api->runtime_profiles&IFS_FS_PROFILE_HOSTED)!=0;
+    CHECK(hosted?
+          (defrag && defrag->header.capabilities==IFS_FS_DEFRAG_ALL &&
+           defrag->map && defrag->plan && defrag->execute && defrag->verify):!defrag);
     const IfsFsCoreOpsV2 *core = (const void *)ifs_fs_group_v2(api, IFS_FS_GROUP_CORE);
     const IfsFsVolumeOpsV2 *vol = (const void *)ifs_fs_group_v2(api, IFS_FS_GROUP_VOLUME);
-    CHECK(core && core->stat && core->directory_entry && core->read && !core->write && vol &&
+    CHECK(core && core->stat && core->directory_entry && core->read && (!!core->write==hosted) && vol &&
           vol->query);
     Device device = {open(argv[2], O_RDONLY), (uint32_t)strtoul(argv[4], NULL, 10), 0};
     struct stat st;
@@ -116,8 +118,10 @@ int main(int argc, char **argv)
     void *mount = NULL, *second = NULL;
     uint32_t variant = 0;
     IfsFsVolumeInfoV2 info = {.structure_bytes = sizeof(info)};
-    CHECK(core->probe(&host, &variant) == IFS_FS_OK && variant == 1);
-    int rc = core->mount(&host, &mount, &info);
+    int rc=core->probe(&host,&variant);
+    if(!strcmp(argv[5],"bad-tree"))CHECK(rc==IFS_FS_CORRUPT && !variant);
+    else CHECK(rc==IFS_FS_OK && variant==1);
+    rc = core->mount(&host, &mount, &info);
     if (!strcmp(argv[5], "bad-tree")) {
         CHECK(rc == IFS_FS_CORRUPT && !mount);
         goto done;
@@ -129,9 +133,10 @@ int main(int argc, char **argv)
     char expected_label[257]={0},actual_label[257]={0};
     uint32_t label_bytes=UINT32_MAX;
     CHECK(pread(device.fd,expected_label,256u,65536u+299u)==256);
-    CHECK(vol->label && !vol->set_label &&
+    CHECK(vol->label && vol->set_label &&
           vol->label(mount,actual_label,sizeof(actual_label),&label_bytes)==IFS_FS_OK &&
           label_bytes==strlen(expected_label) && !strcmp(actual_label,expected_label));
+    CHECK(vol->set_label(mount,"ReadOnlyForbidden")==IFS_FS_ACCESS);
     if (!strcmp(argv[5], "bad-data")) {
         uint8_t byte;
         CHECK(core->read(mount, "/boot/vmlinuz", 0, &byte, 1) == IFS_FS_CORRUPT);
@@ -146,10 +151,10 @@ int main(int argc, char **argv)
         CHECK(core->stat(mount, "/boot/missing", &e) == IFS_FS_NOT_FOUND);
         const IfsFsMetadataOpsV2 *meta=(const void *)ifs_fs_group_v2(api,IFS_FS_GROUP_METADATA);
         IfsFsMetadataV2 metadata={.structure_bytes=sizeof(metadata)};
-        CHECK(meta && meta->get && !meta->set &&
-              meta->header.capabilities==IFS_FS_META_GET_MODE);
+        CHECK(meta && meta->get && (!!meta->set==hosted) &&
+              (meta->header.capabilities&IFS_FS_META_GET_MODE));
         CHECK(meta->get(mount,"/boot/inline",&metadata)==IFS_FS_OK &&
-              metadata.mask==IFS_FS_META_GET_MODE &&
+              (metadata.mask&IFS_FS_METADATA_MODE) &&
               (metadata.mode&0170000u)==0100000u);
         char source_path[1024];
         struct stat source_stat;
@@ -186,7 +191,7 @@ int main(int argc, char **argv)
             else
                 CHECK(0);
         }
-        CHECK((seen & 7) == 7);
+        CHECK((seen & 15) == 15);
         /* The existing reader pin must survive a reentrant unmount from
          * actual host I/O. A cache hit need not invoke the callback. */
         active_volume=mount;
