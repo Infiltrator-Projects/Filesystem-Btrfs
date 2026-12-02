@@ -5,7 +5,7 @@
 static int tx_child_space(BtrfsTransaction *tx,uint64_t bytes)
 {
     uint64_t reserved=tx->fresh+
-        (tx->trees+(uint64_t)tx->csum_child_capacity)*tx->r->node+
+        (tx->trees+tx->branch_reserved)*tx->r->node+
         (tx->data_chunk==tx->chunk?tx->data_bytes:0u);
     uint64_t base=tx->chunk->physical[0],logical=tx->chunk->logical;
     uint64_t cursor=base,end=base+tx->chunk->length;

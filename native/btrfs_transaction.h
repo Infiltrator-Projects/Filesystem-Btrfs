@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Copy-on-write transactions for private internal roots and level-one file
- * and checksum trees in single-device SINGLE/DUP metadata groups, with file
- * payloads placed in the applicable data or mixed group.
+ * Copy-on-write transactions for private internal roots and level-one file,
+ * checksum and UUID trees in single-device SINGLE/DUP metadata groups, with
+ * file payloads placed in the applicable data or mixed group.
  * All edits are made to heap copies. Allocate replacement blocks from the
  * committed allocation trees, flush their contents, then publish the roots.
  */
@@ -27,9 +27,10 @@ typedef struct {
     uint32_t file_capacity, old_count, child_count;
     uint8_t *old_index, *children;
     uint64_t children_at;
-    uint32_t csum_capacity,csum_old_count,csum_child_count,csum_child_capacity;
-    uint8_t *csum_index,*csum_children;
-    uint64_t csum_children_at;
+    uint32_t branch_capacity[TX_COUNT],branch_old_count[TX_COUNT];
+    uint32_t branch_child_count[TX_COUNT],branch_child_capacity[TX_COUNT];
+    uint8_t *branch_index[TX_COUNT],*branch_children[TX_COUNT];
+    uint64_t branch_at[TX_COUNT],branch_reserved;
     uint8_t *chunk_leaf,*chunk_child;
     uint64_t chunk_address,chunk_child_address,resize_bytes;
 } BtrfsTransaction;
@@ -66,7 +67,7 @@ static uint8_t *tx_group_items(BtrfsTransaction *tx)
 static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
 {
     uint32_t capacity=tree==TX_FILE?tx->file_capacity:
-        tree==TX_CSUM?tx->csum_capacity:tx->r->node;
+        tx->branch_capacity[tree]?tx->branch_capacity[tree]:tx->r->node;
     if(size>tx->r->node-126)return IFS_FS_NO_SPACE;
     return btrfs_leaf_insert(tx->leaf[tree],capacity,key.id,key.type,key.offset,size,out);
 }
@@ -122,7 +123,9 @@ static void tx_close(BtrfsTransaction *tx)
     release(tx->r,tx->chunk_leaf);
     release(tx->r,tx->chunk_child);
     release(tx->r,tx->old_index);release(tx->r,tx->children);
-    release(tx->r,tx->csum_index);release(tx->r,tx->csum_children);
+    for(unsigned i=0;i<TX_COUNT;++i) {
+        release(tx->r,tx->branch_index[i]);release(tx->r,tx->branch_children[i]);
+    }
     release(tx->r,tx->groups);
 }
 static const Mapping *tx_mapping(BtrfsReader *r,uint64_t logical,uint64_t bytes,uint64_t kind)
@@ -276,7 +279,6 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
 {
     tx->r=r;
     tx->file_capacity=r->node;
-    tx->csum_capacity=r->node;
     bool block_groups=r->block_groups.logical!=0;
     tx->trees=block_groups?TX_COUNT:tx->snapshot?TX_BLOCK:
         change_csum?TX_UUID:TX_CSUM;
@@ -318,16 +320,18 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     if(block_groups)tx->old[TX_BLOCK]=r->block_groups;
     for(unsigned i=0;i<tx->trees;++i) {
         if(!tx->old[i].logical)continue;
-        if(tx->old[i].level && ((i!=TX_FILE && i!=TX_CSUM) ||
+        if(tx->old[i].level && ((i!=TX_FILE && i!=TX_CSUM && i!=TX_UUID) ||
            tx->old[i].level!=1 || tx->compact_only))return IFS_FS_UNSUPPORTED;
         uint32_t n;
-        if(i==TX_CSUM && tx->old[i].level==1) {
-            rc=load_node(r,tx->old[i],NULL,NULL,&tx->csum_index,&tx->csum_old_count);
-            if(rc==IFS_FS_OK && !tx->csum_old_count)rc=IFS_FS_CORRUPT;
+        if((i==TX_CSUM || i==TX_UUID) && tx->old[i].level==1) {
+            rc=load_node(r,tx->old[i],NULL,NULL,&tx->branch_index[i],
+                         &tx->branch_old_count[i]);
+            if(rc==IFS_FS_OK && !tx->branch_old_count[i])rc=IFS_FS_CORRUPT;
             if(rc==IFS_FS_OK)rc=tx_flatten_tree(r,tx->old[i],&tx->leaf[i],
-                                                &tx->csum_capacity);
+                                                &tx->branch_capacity[i]);
             if(rc==IFS_FS_OK) {
-                tx->csum_child_capacity=tx->csum_capacity/r->node;
+                tx->branch_child_capacity[i]=tx->branch_capacity[i]/r->node;
+                tx->branch_reserved+=tx->branch_child_capacity[i];
             }
         } else rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
         if(rc!=IFS_FS_OK)return rc;
@@ -359,13 +363,18 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
                 if(m->physical[stripe]<mirrors[j]+65536 &&
                    mirrors[j]<m->physical[stripe]+m->length)contains=false;
         if(!contains)continue;
-        uint64_t metadata=(tx->trees+(uint64_t)tx->csum_child_capacity)*r->node;
+        uint64_t metadata=(tx->trees+tx->branch_reserved)*r->node;
         bool colocate=data_bytes && (tx->snapshot || type==5u);
         if(colocate && data_bytes>UINT64_MAX-metadata)return IFS_FS_NO_SPACE;
         placement=tx_find_free(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh);
         if(placement==IFS_FS_OK) {
             tx->chunk=m;
-            tx->csum_children_at=tx->fresh+tx->trees*(uint64_t)r->node;
+            uint64_t branch=tx->fresh+tx->trees*(uint64_t)r->node;
+            for(unsigned tree=0;tree<tx->trees;++tree) {
+                if(!tx->branch_child_capacity[tree])continue;
+                tx->branch_at[tree]=branch;
+                branch+=tx->branch_child_capacity[tree]*(uint64_t)r->node;
+            }
             if(colocate) {
                 tx->data_chunk=m;tx->data_fresh=tx->fresh+metadata;
             }
@@ -383,8 +392,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     tx->data_kind=tx->snapshot?2u:1u;
     if(!data_bytes) {
         tx->data_chunk=tx->chunk;
-        tx->data_fresh=tx->fresh+
-            (tx->trees+(uint64_t)tx->csum_child_capacity)*r->node;
+        tx->data_fresh=tx->fresh+(tx->trees+tx->branch_reserved)*r->node;
     } else if(!tx->data_chunk) {
         placement=IFS_FS_UNSUPPORTED;
         for(size_t i=0;i<r->mappings;++i) {
@@ -434,8 +442,8 @@ static int tx_move_roots(BtrfsTransaction *tx)
                 infiltratr_store_le64(item+295,tx->generation);
                 infiltratr_store_le64(item+327,tx->now/1000000000);
                 infiltratr_store_le32(item+335,(uint32_t)(tx->now%1000000000));
-            } else if(i==TX_CSUM)infiltratr_store_le64(item+192,
-                (tx->csum_child_count+1u)*(uint64_t)r->node);
+            } else if(tx->branch_index[i])infiltratr_store_le64(item+192,
+                (tx->branch_child_count[i]+1u)*(uint64_t)r->node);
         }
         infiltratr_store_le64(tx->leaf[i]+48,at);
         infiltratr_store_le64(tx->leaf[i]+80,tx->generation);
@@ -555,14 +563,14 @@ static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
     return IFS_FS_OK;
 }
 
-/* Flattening a level-one checksum tree lets checksum edits use the same key
+/* Flattening a level-one auxiliary tree lets its edits use the same key
  * operations as a leaf. Repack those records into private children, replace
  * every child metadata reference, and leave the root ready for tx_move_roots.
  * The reservation includes three growth leaves beyond the committed fanout. */
-static int tx_pack_checksums(BtrfsTransaction *tx)
+static int tx_pack_indexed_tree(BtrfsTransaction *tx,unsigned tree)
 {
-    if(!tx->csum_index)return IFS_FS_OK;
-    BtrfsReader *r=tx->r;uint8_t *flat=tx->leaf[TX_CSUM];
+    if(!tx->branch_index[tree])return IFS_FS_OK;
+    BtrfsReader *r=tx->r;uint8_t *flat=tx->leaf[tree];
     uint32_t count=le32(flat+96),pages=1,used=101;
     for(uint32_t i=0;i<count;++i) {
         uint32_t bytes=le32(flat+101+25*i+21);
@@ -570,7 +578,8 @@ static int tx_pack_checksums(BtrfsTransaction *tx)
         if(bytes+25>r->node-used){++pages;used=101;}
         used+=bytes+25;
     }
-    if(pages>tx->csum_child_capacity || (pages>1 && pages>(r->node-101)/33))
+    if(pages>tx->branch_child_capacity[tree] ||
+       (pages>1 && pages>(r->node-101)/33))
         return IFS_FS_NO_SPACE;
     size_t total=(size_t)pages*r->node;
     uint8_t *blocks=allocate(r,total);
@@ -580,9 +589,9 @@ static int tx_pack_checksums(BtrfsTransaction *tx)
         uint8_t *block=blocks+(size_t)i*r->node;
         memcpy(block,flat,96);block[100]=0;infiltratr_store_le32(block+96,0);
         infiltratr_store_le64(block+80,tx->generation);
-        infiltratr_store_le64(block+88,tx->old[TX_CSUM].owner);
+        infiltratr_store_le64(block+88,tx->old[tree].owner);
         if(pages>1)infiltratr_store_le64(block+48,
-            tx->csum_children_at+(uint64_t)i*r->node);
+            tx->branch_at[tree]+(uint64_t)i*r->node);
     }
     uint32_t page=0;used=101;
     for(uint32_t i=0;i<count;++i) {
@@ -601,7 +610,7 @@ static int tx_pack_checksums(BtrfsTransaction *tx)
         memset(root,0,r->node);memcpy(root,flat,96);root[100]=1;
         infiltratr_store_le32(root+96,pages);
         infiltratr_store_le64(root+80,tx->generation);
-        infiltratr_store_le64(root+88,tx->old[TX_CSUM].owner);
+        infiltratr_store_le64(root+88,tx->old[tree].owner);
         for(uint32_t i=0;i<pages;++i) {
             uint8_t *block=blocks+(size_t)i*r->node,*slot=root+101+33*i;
             memcpy(slot,block+101,17);
@@ -610,9 +619,10 @@ static int tx_pack_checksums(BtrfsTransaction *tx)
         }
     }
     int rc=IFS_FS_OK;
-    for(uint32_t i=0;i<tx->csum_old_count && rc==IFS_FS_OK;++i) {
-        uint8_t *slot=tx->csum_index+101+33*i;Key first=disk_key(slot),metadata;
-        Tree old={le64(slot+17),le64(slot+25),tx->old[TX_CSUM].owner,0};
+    for(uint32_t i=0;i<tx->branch_old_count[tree] && rc==IFS_FS_OK;++i) {
+        uint8_t *slot=tx->branch_index[tree]+101+33*i;
+        Key first=disk_key(slot),metadata;
+        Tree old={le64(slot+17),le64(slot+25),tx->old[tree].owner,0};
         const Mapping *group=tx_mapping(r,old.logical,r->node,2u);
         if(!group){rc=IFS_FS_UNSUPPORTED;break;}
         rc=tx_metadata_item(tx,old,&first,old.owner,NULL,&metadata);
@@ -622,16 +632,16 @@ static int tx_pack_checksums(BtrfsTransaction *tx)
     }
     for(uint32_t i=0;i<(pages>1?pages:0) && rc==IFS_FS_OK;++i) {
         uint8_t *block=blocks+(size_t)i*r->node;
-        rc=tx_add_metadata_item(tx,le64(block+48),0,tx->old[TX_CSUM].owner,block);
+        rc=tx_add_metadata_item(tx,le64(block+48),0,tx->old[tree].owner,block);
         if(rc==IFS_FS_OK)rc=tx_group_delta(tx,tx->chunk,r->node,true);
     }
     if(rc!=IFS_FS_OK) {
         if(root!=blocks)release(r,root);
         release(r,blocks);return rc;
     }
-    release(r,flat);tx->leaf[TX_CSUM]=root;
+    release(r,flat);tx->leaf[tree]=root;
     if(root!=blocks) {
-        tx->csum_children=blocks;tx->csum_child_count=pages;
+        tx->branch_children[tree]=blocks;tx->branch_child_count[tree]=pages;
     }
     return IFS_FS_OK;
 }
@@ -660,7 +670,8 @@ static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes
 static int tx_publish(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
-    int rc=tx_pack_checksums(tx);
+    int rc=tx_pack_indexed_tree(tx,TX_CSUM);
+    if(rc==IFS_FS_OK)rc=tx_pack_indexed_tree(tx,TX_UUID);
     if(rc==IFS_FS_OK)rc=tx_pack_files(tx);
     if(rc==IFS_FS_OK)rc=tx_move_roots(tx);
     for(size_t i=0;rc==IFS_FS_OK && i<tx->group_count;++i)
@@ -670,12 +681,13 @@ static int tx_publish(BtrfsTransaction *tx)
         rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,2,tx->children);
         if(rc!=IFS_FS_OK)return rc;
     }
-    if(tx->csum_child_count) {
-        for(uint32_t i=0;i<tx->csum_child_count;++i)
+    for(unsigned tree=0;tree<tx->trees;++tree) {
+        if(!tx->branch_child_count[tree])continue;
+        for(uint32_t i=0;i<tx->branch_child_count[tree];++i)
             btrfs_block_digest(r->checksum_type,
-                tx->csum_children+(size_t)i*r->node,r->node);
-        rc=tx_write_logical(tx,tx->csum_children_at,
-            tx->csum_child_count*r->node,2,tx->csum_children);
+                tx->branch_children[tree]+(size_t)i*r->node,r->node);
+        rc=tx_write_logical(tx,tx->branch_at[tree],
+            tx->branch_child_count[tree]*r->node,2,tx->branch_children[tree]);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(tx->chunk_leaf) {
