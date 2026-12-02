@@ -1350,7 +1350,12 @@ int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool
         rc=follow(r,&child,&d);
         if (rc!=IFS_FS_OK) break;
         if ((child.inode.mode & 0170000u)==0120000u) {
-            if (nofollow || ++links>40) { rc=IFS_FS_UNSUPPORTED; break; }
+            /* Common V2 NOFOLLOW applies to the final pathname component,
+             * exactly like the native open contract. It must not prevent an
+             * intermediate directory symlink from resolving. */
+            const char *tail=cursor;
+            while(*tail=='/')++tail;
+            if ((nofollow && !*tail) || ++links>40) { rc=IFS_FS_UNSUPPORTED; break; }
             uint64_t length=child.inode.size;
             size_t remaining=strlen(cursor);
             if (!length || length>4095 || length>=capacity-remaining) {
