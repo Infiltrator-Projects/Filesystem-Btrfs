@@ -1559,6 +1559,11 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     if(!n || n>255 || bytes>UINT16_MAX)return IFS_FS_INVALID;
     bool access=!strcmp(key,"system.posix_acl_access"), def=!strcmp(key,"system.posix_acl_default");
     bool property=!strcmp(key,compression_key);
+    /* POSIX ACL payloads cannot be empty. Common's ACL setter therefore
+     * uses an empty value to remove the native ACL, matching the existing
+     * empty compression-property reset without taking that meaning away
+     * from ordinary user xattrs, where zero-length values are valid. */
+    bool erase=!bytes && (access || def || property);
     int policy=property?tx_compression_value(data,bytes):0;
     if(property && policy<0)return IFS_FS_INVALID;
     if(!access && !def && !property && !(n>5 && !memcmp(key,"user.",5)) &&
@@ -1573,10 +1578,13 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     if(property && ((mode&0170000u)!=0100000u && (mode&0170000u)!=0040000u))return IFS_FS_INVALID;
     if(property && (f.inode.flags&3u))return IFS_FS_UNSUPPORTED;
     if(access || def) {
-        if(!data || (def && (mode&0170000u)!=0040000u) || (mode&0170000u)==0120000u)
+        if((bytes && !data) || (def && (mode&0170000u)!=0040000u) ||
+           (mode&0170000u)==0120000u)
             return IFS_FS_INVALID;
-        rc=tx_acl_mode(data,bytes,&mode);
-        if(rc!=IFS_FS_OK)return rc;
+        if(bytes) {
+            rc=tx_acl_mode(data,bytes,&mode);
+            if(rc!=IFS_FS_OK)return rc;
+        }
     }
     BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,false);
@@ -1597,9 +1605,11 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
         }
         pos+=30+k+value;
     }
+    if(erase && flags==1){rc=IFS_FS_INVALID;goto done;}
+    if(erase && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
     if(flags==1 && remove){rc=IFS_FS_EXISTS;goto done;}
     if(flags==2 && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
-    uint32_t keep=size-remove,append=property && !bytes?0:30+(uint32_t)n+bytes;
+    uint32_t keep=size-remove,append=erase?0:30+(uint32_t)n+bytes;
     if(keep+append>r->node-126){rc=IFS_FS_NO_SPACE;goto done;}
     uint8_t *saved=keep?allocate(r,keep):NULL;
     if(keep && !saved){rc=IFS_FS_NO_MEMORY;goto done;}
