@@ -983,6 +983,12 @@ static int open_mutating(void *volume,const char *path,uint32_t flags,void **out
     if(create) { target=candidate;candidate=NULL;size=0; }
     else {
         rc=btrfs_reader_open_path(m->reader,candidate,nofollow,false,&target,&size);
+        /* O_CREAT follows a final symlink. If its target is the only missing
+         * component, create the native file at that resolved target. */
+        if(rc==IFS_FS_NOT_FOUND && (flags&IFS_FS_OPEN_CREATE) && !nofollow) {
+            rc=btrfs_reader_create_path(m->reader,candidate,&target);
+            if(rc==IFS_FS_OK){create=true;size=0;}
+        }
         if(rc!=IFS_FS_OK)goto done;
     }
     rc=allocate_open(m,target,flags,0,size,out);

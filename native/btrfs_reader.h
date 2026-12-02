@@ -46,6 +46,7 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out);
 int btrfs_reader_get_xattr(BtrfsReader *,const char *,const char *,void *,uint32_t,uint32_t *);
 int btrfs_reader_get_acl(BtrfsReader *,const char *,void *,uint32_t,uint32_t *);
 int btrfs_reader_open_path(BtrfsReader *,const char *,bool,bool,char **,uint64_t *);
+int btrfs_reader_create_path(BtrfsReader *,const char *,char **);
 int btrfs_reader_readlink(BtrfsReader *,const char *,char *,uint32_t,uint32_t *);
 int btrfs_reader_stat(BtrfsReader *reader, const char *path, IfsFsEntryV2 *out);
 int btrfs_reader_stat_nofollow(BtrfsReader *reader,const char *path,IfsFsEntryV2 *out);

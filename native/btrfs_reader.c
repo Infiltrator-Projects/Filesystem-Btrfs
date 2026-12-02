@@ -1305,8 +1305,8 @@ int btrfs_reader_read(BtrfsReader *r, const char *path, uint64_t offset, void *o
  * target path on the handle so later reads address the same directory entry.
  * Relative links begin in the containing directory, including at subvolume
  * boundaries. An absolute link restarts at the mounted root. */
-int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool directory,
-                           char **target, uint64_t *size)
+static int resolve_open_path(BtrfsReader *r,const char *path,bool nofollow,bool directory,
+                             bool allow_missing,char **target,uint64_t *size)
 {
     if (!r || !target || !size || !path || path[0]!='/')
         return IFS_FS_INVALID;
@@ -1321,7 +1321,7 @@ int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool
     canonical[0]='/'; canonical[1]=0;
     size_t used=1;
     char *cursor=pending;
-    unsigned links=0;
+    unsigned links=0;bool missing=false;
     File f;
     const char *name;
     size_t n;
@@ -1345,7 +1345,14 @@ int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool
         DirectorySearch d={.match=component,.length=(uint32_t)n};
         rc=range(r,f.tree,f.id,DIR_INDEX,dir_item,&d);
         if (rc!=IFS_FS_OK) break;
-        if (!d.found) { rc=IFS_FS_NOT_FOUND; break; }
+        if (!d.found) {
+            if(!allow_missing || *cursor) { rc=IFS_FS_NOT_FOUND; break; }
+            size_t separator=used!=1;
+            if(n+separator>=capacity-used){rc=IFS_FS_NO_SPACE;break;}
+            if(separator)canonical[used++]='/';
+            memcpy(canonical+used,component,n);used+=n;canonical[used]=0;
+            missing=true;break;
+        }
         File child=f;
         rc=follow(r,&child,&d);
         if (rc!=IFS_FS_OK) break;
@@ -1381,12 +1388,23 @@ int btrfs_reader_open_path(BtrfsReader *r, const char *path, bool nofollow, bool
         /* Leave a trailing slash for directory validation on the next turn. */
         if (*cursor=='/' && (f.inode.mode & 0170000u)==0040000u) ++cursor;
     }
-    if (rc==IFS_FS_OK && (f.inode.mode & 0170000u)!=(directory?0040000u:0100000u))
+    if (rc==IFS_FS_OK && !missing &&
+        (f.inode.mode & 0170000u)!=(directory?0040000u:0100000u))
         rc=directory?IFS_FS_INVALID:IFS_FS_UNSUPPORTED;
-    if (rc==IFS_FS_OK) { *size=f.inode.size; *target=canonical; canonical=NULL; }
+    if (rc==IFS_FS_OK) { *size=missing?0:f.inode.size; *target=canonical; canonical=NULL; }
 done:
     release(r,canonical); release(r,pending);
     return rc;
+}
+int btrfs_reader_open_path(BtrfsReader *r,const char *path,bool nofollow,bool directory,
+                           char **target,uint64_t *size)
+{
+    return resolve_open_path(r,path,nofollow,directory,false,target,size);
+}
+int btrfs_reader_create_path(BtrfsReader *r,const char *path,char **target)
+{
+    uint64_t size;
+    return resolve_open_path(r,path,false,false,true,target,&size);
 }
 int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
                           uint32_t capacity,uint32_t *written)
