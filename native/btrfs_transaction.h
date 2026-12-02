@@ -999,7 +999,11 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     if(file.inode.flags & ((1u<<2)|(1u<<6)))return IFS_FS_ACCESS;
     if((file.inode.flags & (1u<<7)) && (truncate || offset!=file.inode.size))
         return IFS_FS_ACCESS;
-    if(file.inode.flags & ~(UINT64_C(0x80)|BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
+    /* SYNC is already satisfied by the durable Common transaction. NODUMP
+     * and NOATIME do not alter file-data layout; preserve them while writing
+     * instead of rejecting an otherwise ordinary native inode. */
+    if(file.inode.flags&~(uint64_t)BTRFS_INODE_FILE_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     unsigned codec=0;
     if(!relocate) {
         rc=tx_file_compression(r,file,&codec);
@@ -1120,6 +1124,8 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if(update->mask&IFS_FS_METADATA_ATTRIBUTES) {
         uint32_t current=(uint32_t)f.inode.flags;
         if(update->attributes&~BTRFS_INODE_FLAG_MASK)return IFS_FS_INVALID;
+        if((update->attributes&BTRFS_INODE_DIRSYNC) &&
+           (f.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
         /* COW, checksum, compression, preallocation and internal root flags
          * describe the existing layout.  They require their dedicated native
          * operations and cannot safely be toggled as generic metadata. */
