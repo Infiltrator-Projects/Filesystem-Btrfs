@@ -33,26 +33,21 @@ static int tx_child_refs(BtrfsTransaction *tx)
     uint8_t *extents=tx->leaf[TX_EXTENT];
     for(unsigned i=0;i<tx->old_count;++i) {
         uint8_t *slot=tx->old_index+101+33*i;
-        Key key={le64(slot+17),169,0};
+        Tree child={le64(slot+17),le64(slot+25),tx->old[TX_FILE].owner,0};
+        Key key=tx_metadata_key(tx,child.logical,0),first=disk_key(slot);
         const Mapping *old_group=tx_mapping(tx->r,key.id,tx->r->node,2u);
         if(!old_group)return IFS_FS_UNSUPPORTED;
-        uint32_t size;
-        uint8_t *ref=tx_find(extents,key,&size);
-        if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=le64(slot+25) ||
-           le64(ref+16)!=2 || ref[24]!=176 ||
-           le64(ref+25)!=tx->old[TX_FILE].owner)return IFS_FS_UNSUPPORTED;
+        int rc=tx_metadata_item(tx,child,&first,tx->old[TX_FILE].owner,NULL,&key);
+        if(rc!=IFS_FS_OK)return rc;
         btrfs_leaf_remove(extents,btrfs_slot_index(extents,key.id,key.type,key.offset));
-        int rc=tx_group_delta(tx,old_group,tx->r->node,false);
+        rc=tx_group_delta(tx,old_group,tx->r->node,false);
         if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned i=0;i<tx->child_count;++i) {
         uint64_t at=tx->children_at+i*(uint64_t)tx->r->node;
-        uint8_t *ref;
-        int rc=tx_insert(tx,TX_EXTENT,(Key){at,169,0},33,&ref);
+        uint8_t *block=tx->children+(size_t)i*tx->r->node;
+        int rc=tx_add_metadata_item(tx,at,0,tx->old[TX_FILE].owner,block);
         if(rc!=IFS_FS_OK)return rc;
-        infiltratr_store_le64(ref,1);infiltratr_store_le64(ref+8,tx->generation);
-        infiltratr_store_le64(ref+16,2);ref[24]=176;
-        infiltratr_store_le64(ref+25,tx->old[TX_FILE].owner);
         rc=tx_group_delta(tx,tx->chunk,tx->r->node,true);
         if(rc!=IFS_FS_OK)return rc;
     }
