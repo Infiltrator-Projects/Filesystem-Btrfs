@@ -1215,6 +1215,44 @@ static int tx_unlink_record(BtrfsTransaction *tx,Key key,const char *name,size_t
     return rc;
 }
 
+/* Remove one namespace link and retire the inode only when it was the last
+ * link. Directory callers must already have removed the name records. */
+static int tx_drop_link_target(BtrfsTransaction *tx,File file)
+{
+    uint8_t *leaf=tx->leaf[TX_FILE];uint32_t size;
+    uint8_t *item=tx_find(leaf,(Key){file.id,INODE_ITEM,0},&size);
+    if(!item || size!=160 || !le32(item+40))return IFS_FS_CORRUPT;
+    uint32_t links=le32(item+40);
+    if((file.inode.mode&0170000u)==0040000u && (links!=1 || file.inode.size))
+        return IFS_FS_ACCESS;
+    if(links==1) {
+        for(uint32_t i=le32(leaf+96);i;--i) {
+            uint8_t *slot=leaf+101+25*(i-1);Key k=disk_key(slot);
+            if(k.id!=file.id)continue;
+            if(k.type==EXTENT_DATA) {
+                uint8_t *extent=leaf+101+le32(slot+17);
+                if(le32(slot+21)<21)return IFS_FS_CORRUPT;
+                if(extent[20]) {
+                    if(le32(slot+21)!=53)return IFS_FS_UNSUPPORTED;
+                    int rc=tx_drop_file_allocation(tx,5,file.id,k.offset,extent);
+                    if(rc!=IFS_FS_OK)return rc;
+                }
+            } else if(k.type!=INODE_ITEM && k.type!=XATTR_ITEM) {
+                return IFS_FS_UNSUPPORTED;
+            }
+            btrfs_leaf_remove(leaf,i-1);
+        }
+    } else {
+        item=tx_find(leaf,(Key){file.id,INODE_ITEM,0},&size);
+        if(!item || size!=160 || le64(item+72)==UINT64_MAX)return IFS_FS_CORRUPT;
+        infiltratr_store_le32(item+40,links-1);
+        infiltratr_store_le64(item+8,tx->generation);
+        infiltratr_store_le64(item+72,le64(item+72)+1);
+        tx_store_time(item+124,(int64_t)tx->now);
+    }
+    return IFS_FS_OK;
+}
+
 int btrfs_reader_remove(BtrfsReader *r,const char *path)
 {
     if(!r || !path || *path!='/')return IFS_FS_INVALID;
@@ -1247,43 +1285,15 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
     rc=tx_open(&tx,r,0,true);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE];uint32_t size;
-    uint8_t *item=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
-    if(!item || size!=160 || !le32(item+40)) {rc=IFS_FS_CORRUPT;goto done;}
-    uint32_t links=le32(item+40);
-    if((f.inode.mode&0170000u)==0040000u && (links!=1 || f.inode.size)) {
-        rc=IFS_FS_ACCESS;goto done;
-    }
     Key keys[]={{dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,bytes)},
                 {dir.id,DIR_INDEX,d.sequence},{f.id,12,dir.id}};
     for(unsigned i=0;i<3;++i) {
         rc=tx_unlink_record(&tx,keys[i],base,bytes,f.id,d.sequence,false);
         if(rc!=IFS_FS_OK)goto done;
     }
-    if(links==1) {
-        for(uint32_t i=le32(leaf+96);i;--i) {
-            uint8_t *slot=leaf+101+25*(i-1);Key k=disk_key(slot);
-            if(k.id!=f.id)continue;
-            if(k.type==EXTENT_DATA) {
-                uint8_t *extent=leaf+101+le32(slot+17);
-                if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
-                if(extent[20]!=0) {
-                    if(le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
-                    rc=tx_drop_file_allocation(&tx,5,f.id,k.offset,extent);
-                    if(rc!=IFS_FS_OK)goto done;
-                }
-            } else if(k.type!=INODE_ITEM && k.type!=XATTR_ITEM) {
-                rc=IFS_FS_UNSUPPORTED;goto done;
-            }
-            btrfs_leaf_remove(leaf,i-1);
-        }
-    } else {
-        item=tx_find(leaf,(Key){f.id,INODE_ITEM,0},&size);
-        if(!item || size!=160 || le64(item+72)==UINT64_MAX){rc=IFS_FS_CORRUPT;goto done;}
-        infiltratr_store_le32(item+40,links-1);
-        infiltratr_store_le64(item+8,tx.generation);infiltratr_store_le64(item+72,le64(item+72)+1);
-        tx_store_time(item+124,(int64_t)tx.now);
-    }
-    item=tx_find(leaf,(Key){dir.id,INODE_ITEM,0},&size);
+    rc=tx_drop_link_target(&tx,f);
+    if(rc!=IFS_FS_OK)goto done;
+    uint8_t *item=tx_find(leaf,(Key){dir.id,INODE_ITEM,0},&size);
     if(!item || size!=160 || le64(item+16)<2*bytes || le64(item+72)==UINT64_MAX) {
         rc=IFS_FS_CORRUPT;goto done;
     }
