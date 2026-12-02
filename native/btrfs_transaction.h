@@ -915,7 +915,7 @@ static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes
     for(unsigned copy=0;;++copy) {
         IfsFsHostRuntimeV2 *host;
         uint64_t physical;
-        int rc=physical_copy(tx->r,logical,bytes,kind,copy,&host,&physical);
+        int rc=physical_copy(tx->r,logical,bytes,kind,copy,&host,&physical,NULL);
         if(rc==IFS_FS_NOT_FOUND)break;
         if(rc!=IFS_FS_OK)return rc;
         rc=ifs_fs_host_write_bytes_v2(host,physical,data,bytes);

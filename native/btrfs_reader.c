@@ -91,6 +91,27 @@ typedef struct {
     IfsFsHostRuntimeV2 host;
     bool owned;
 } Member;
+
+static uint64_t mapping_profile(const Mapping *mapping)
+{
+    return mapping->flags & ~UINT64_C(7);
+}
+
+static unsigned mapping_data_stripes(const Mapping *mapping)
+{
+    const uint64_t profile = mapping_profile(mapping);
+    if (profile == UINT64_C(0x08))
+        return mapping->stripes;
+    if (profile == UINT64_C(0x40))
+        return mapping->stripes / 2u;
+    return 1u;
+}
+
+static uint64_t mapping_stripe_span(const Mapping *mapping)
+{
+    unsigned data = mapping_data_stripes(mapping);
+    return data ? mapping->length / data : 0u;
+}
 struct BtrfsReader {
     IfsFsHostRuntimeV2 host;
     uint8_t fsid[16], metadata_uuid[16], device_uuid[16];
@@ -228,7 +249,7 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         .flags = le64(p + 24), .stripes = le16(p + 44), .sub_stripes = le16(p + 46)};
     if (!m.stripes || size != 48u + 32u * m.stripes || !m.length || m.logical % r->sector ||
         m.length % r->sector || m.length > UINT64_MAX - m.logical || !m.stripe_length ||
-        m.stripe_length % r->sector || !(m.flags & 7u))
+        m.stripe_length % r->node || !(m.flags & 7u))
         return IFS_FS_CORRUPT;
     const uint64_t profile = m.flags & ~UINT64_C(7);
     unsigned required = 0;
@@ -240,10 +261,21 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         required = 3;
     else if (profile == UINT64_C(0x400))
         required = 4;
-    else
+    else if (profile == UINT64_C(0x08)) {
+        if (m.stripes < 2u || m.sub_stripes > 1u)
+            return IFS_FS_CORRUPT;
+    } else if (profile == UINT64_C(0x40)) {
+        if (m.sub_stripes != 2u || m.stripes < 2u || m.stripes % 2u)
+            return IFS_FS_CORRUPT;
+    } else
         return IFS_FS_UNSUPPORTED;
-    if (m.stripes != required || m.sub_stripes)
+    if (required && (m.stripes != required || m.sub_stripes > 1u))
         return IFS_FS_CORRUPT;
+    const unsigned data_stripes = mapping_data_stripes(&m);
+    if (!data_stripes || m.stripe_length > UINT64_MAX / data_stripes ||
+        m.length % (m.stripe_length * data_stripes))
+        return IFS_FS_CORRUPT;
+    const uint64_t stripe_span = mapping_stripe_span(&m);
     m.stripe = allocate(r, m.stripes * sizeof(*m.stripe));
     if (!m.stripe)
         return IFS_FS_NO_MEMORY;
@@ -259,7 +291,7 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         m.stripe[i] = (Stripe){.device = member->device, .physical = le64(stripe + 8),
             .member = (size_t)(member - r->members)};
         if (m.stripe[i].physical % r->sector || m.stripe[i].physical > member->bytes ||
-            m.length > member->bytes - m.stripe[i].physical) {
+            stripe_span > member->bytes - m.stripe[i].physical) {
             release(r, m.stripe);
             return IFS_FS_CORRUPT;
         }
@@ -267,8 +299,8 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
     for (unsigned a = 0; a < m.stripes; ++a)
         for (unsigned b = a + 1; b < m.stripes; ++b) {
             if (m.stripe[a].device == m.stripe[b].device &&
-                m.stripe[a].physical < m.stripe[b].physical + m.length &&
-                m.stripe[b].physical < m.stripe[a].physical + m.length) {
+                m.stripe[a].physical < m.stripe[b].physical + stripe_span &&
+                m.stripe[b].physical < m.stripe[a].physical + stripe_span) {
                 release(r, m.stripe);
                 return IFS_FS_CORRUPT;
             }
@@ -280,6 +312,7 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         }
     for (size_t i = 0; i < r->mappings; ++i) {
         const Mapping *old = &r->map[i];
+        const uint64_t old_span = mapping_stripe_span(old);
         bool same = old->logical == m.logical && old->length == m.length &&
             old->stripe_length == m.stripe_length && old->flags == m.flags &&
             old->stripes == m.stripes && old->sub_stripes == m.sub_stripes;
@@ -297,8 +330,8 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         for (unsigned a = 0; a < m.stripes; ++a)
             for (unsigned b = 0; b < old->stripes; ++b)
                 if (m.stripe[a].device == old->stripe[b].device &&
-                    m.stripe[a].physical < old->stripe[b].physical + old->length &&
-                    old->stripe[b].physical < m.stripe[a].physical + m.length) {
+                    m.stripe[a].physical < old->stripe[b].physical + old_span &&
+                    old->stripe[b].physical < m.stripe[a].physical + stripe_span) {
                     release(r, m.stripe);
                     return IFS_FS_CORRUPT;
                 }
@@ -328,7 +361,8 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
  * before accepting it; only then can the alternate physical replica be used.
  * Never fall back to an unrelated chunk or an unchecked metadata copy. */
 static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t kind,
-                         unsigned copy, IfsFsHostRuntimeV2 **host, uint64_t *physical)
+                         unsigned copy, IfsFsHostRuntimeV2 **host, uint64_t *physical,
+                         uint32_t *contiguous)
 {
     for (size_t i = 0; i < r->mappings; ++i) {
         const Mapping *m = &r->map[i];
@@ -337,12 +371,34 @@ static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t ki
         const uint64_t delta = at - m->logical;
         if (!(m->flags & kind) || size > m->length - delta)
             return IFS_FS_CORRUPT;
-        if (copy >= m->stripes)
+        const uint64_t profile = mapping_profile(m);
+        unsigned stripe = copy;
+        uint64_t physical_delta = delta;
+        uint64_t available = m->length - delta;
+        if (profile == UINT64_C(0x08) || profile == UINT64_C(0x40)) {
+            const unsigned data = mapping_data_stripes(m);
+            const unsigned copies = profile == UINT64_C(0x40) ? 2u : 1u;
+            if (!data || copy >= copies)
+                return IFS_FS_NOT_FOUND;
+            const uint64_t stripe_number = delta / m->stripe_length;
+            const uint64_t inside = delta % m->stripe_length;
+            const unsigned base = (unsigned)(stripe_number % data) * copies;
+            stripe = base + copy;
+            physical_delta = (stripe_number / data) * m->stripe_length + inside;
+            available = m->stripe_length - inside;
+            if (available > m->length - delta)
+                available = m->length - delta;
+        } else if (copy >= m->stripes) {
             return IFS_FS_NOT_FOUND;
-        if (m->stripe[copy].member >= r->member_count)
+        }
+        if (contiguous)
+            *contiguous = available > UINT32_MAX ? UINT32_MAX : (uint32_t)available;
+        if (size > available)
+            return IFS_FS_NO_SPACE;
+        if (stripe >= m->stripes || m->stripe[stripe].member >= r->member_count)
             return IFS_FS_CORRUPT;
-        *host = &r->members[m->stripe[copy].member].host;
-        *physical = m->stripe[copy].physical + delta;
+        *host = &r->members[m->stripe[stripe].member].host;
+        *physical = m->stripe[stripe].physical + physical_delta;
         return IFS_FS_OK;
     }
     return IFS_FS_CORRUPT;
@@ -357,10 +413,28 @@ static const Stripe *mapping_member(const Mapping *mapping, uint64_t device)
 static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
                              uint32_t size, uint64_t kind, unsigned copy)
 {
-    IfsFsHostRuntimeV2 *host;
-    uint64_t physical;
-    int rc = physical_copy(r, at, size, kind, copy, &host, &physical);
-    return rc == IFS_FS_OK ? ifs_fs_host_read_bytes_v2(host, physical, out, size) : rc;
+    uint8_t *destination = out;
+    uint32_t remaining = size;
+    while (remaining) {
+        IfsFsHostRuntimeV2 *host;
+        uint64_t physical;
+        uint32_t contiguous = 0u;
+        int rc = physical_copy(r, at, remaining, kind, copy, &host, &physical, &contiguous);
+        uint32_t amount = remaining;
+        if (rc == IFS_FS_NO_SPACE) {
+            amount = contiguous;
+            rc = amount ? physical_copy(r, at, amount, kind, copy, &host, &physical, NULL) : rc;
+        }
+        if (rc != IFS_FS_OK)
+            return rc;
+        rc = ifs_fs_host_read_bytes_v2(host, physical, destination, amount);
+        if (rc != IFS_FS_OK)
+            return rc;
+        at += amount;
+        destination += amount;
+        remaining -= amount;
+    }
+    return IFS_FS_OK;
 }
 static int read_verified_sector(BtrfsReader *r, uint64_t at, uint8_t *out,
                                 const uint8_t *checksum)
@@ -953,7 +1027,7 @@ static int scrub_copies(BtrfsReader *r, Scrub *s, uint64_t at, bool metadata,
             return IFS_FS_BUSY;
         IfsFsHostRuntimeV2 *host;
         uint64_t physical;
-        int rc = physical_copy(r, at, length, metadata ? 6 : 1, copy, &host, &physical);
+        int rc = physical_copy(r, at, length, metadata ? 6 : 1, copy, &host, &physical, NULL);
         if (rc == IFS_FS_NOT_FOUND)
             break;
         if (rc != IFS_FS_OK)
@@ -1595,7 +1669,7 @@ int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
 
 /* A Common V2 extent is a physical single-device byte range, never a
  * Btrfs logical bytenr. Inline data and holes have no physical extent;
- * compressed and mirrored data cannot be represented by this contract. */
+ * compressed, mirrored and striped data cannot be represented by this contract. */
 typedef struct {
     uint64_t size,logical,index,first;
     uint32_t count,capacity;
@@ -1688,7 +1762,7 @@ int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
 
 typedef struct {
     const Mapping *chunk;
-    uint64_t base, cursor, limit, previous;
+    uint64_t base, logical, cursor, limit, previous;
     IfsFsAllocationRangeV2 *out;
     uint32_t count, capacity;
     uint64_t owned, advertised;
@@ -1742,11 +1816,16 @@ static int allocation_record(BtrfsReader *r, Key k, const uint8_t *v, uint32_t s
         p->owned += length; /* nonoverlapping ranges bounded by chunk length */
         return IFS_FS_OK;
     }
-    uint64_t physical = p->base + (k.id - p->chunk->logical);
+    uint64_t logical_end=p->logical+(p->limit-p->base);
+    if (k.id+length<=p->logical || k.id>=logical_end)
+        return IFS_FS_OK;
+    uint64_t begin=k.id<p->logical?p->logical:k.id;
+    uint64_t end=k.id+length<logical_end?k.id+length:logical_end;
+    uint64_t physical = p->base + (begin - p->logical);
     int rc = allocation_span(p, physical, (p->chunk->flags & 1) ?
                              IFS_FS_SPACE_FREE : IFS_FS_SPACE_RESERVED);
     if (rc == IFS_FS_OK)
-        rc = allocation_span(p, physical + length, IFS_FS_SPACE_ALLOCATED);
+        rc = allocation_span(p, physical + (end-begin), IFS_FS_SPACE_ALLOCATED);
     return p->cursor == p->limit ? STOP : rc;
 }
 
@@ -1798,7 +1877,7 @@ static int confirm_free_ranges(BtrfsReader *r, const AllocationPage *page)
         const IfsFsAllocationRangeV2 *span = &page->out[i];
         if (span->state != IFS_FS_SPACE_FREE)
             continue;
-        uint64_t start = page->chunk->logical + (span->physical_offset-page->base);
+        uint64_t start = page->logical + (span->physical_offset-page->base);
         FreeSpaceRange range = {.chunk=page->chunk, .cursor=start, .end=start+span->length,
                                 .previous=page->chunk->logical};
         Key low={page->chunk->logical,0,0}, high={range.end-1,UINT8_MAX,UINT64_MAX};
@@ -1836,7 +1915,7 @@ static int account_device_extent(BtrfsReader *r, Key key, const uint8_t *p, uint
     uint64_t logical = le64(p+16), length = le64(p+24);
     for (size_t i=0; i<r->mappings; ++i) {
         const Mapping *m = &r->map[i];
-        if (logical != m->logical || length != m->length)
+        if (logical != m->logical || length != mapping_stripe_span(m))
             continue;
         for (unsigned j=0; j<m->stripes; ++j) {
             if (m->stripe[j].device == r->device && key.offset == m->stripe[j].physical) {
@@ -1887,10 +1966,12 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
         reservation_window(first, mirrors[i], mirrors[i]+65536, &page.limit, &reserved);
     for (size_t i=0; i<r->mappings; ++i) {
         const Mapping *m = &r->map[i];
+        const uint64_t span = mapping_stripe_span(m);
+        const unsigned data_stripes = mapping_data_stripes(m);
         for (unsigned j=0; j<m->stripes; ++j) {
             if (m->stripe[j].device != r->device)
                 continue;
-            uint64_t base=m->stripe[j].physical, end=base+m->length;
+            uint64_t base=m->stripe[j].physical, end=base+span;
             if (first >= end)
                 continue;
             if (first < base) {
@@ -1899,11 +1980,24 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
                 continue;
             }
             page.chunk=m;
-            page.base=base;
-            if (m->logical < 65536) {
-                uint64_t prefix=65536-m->logical;
-                if (prefix > m->length) prefix=m->length;
-                reservation_window(first,base,base+prefix,&page.limit,&reserved);
+            if (data_stripes > 1u) {
+                uint64_t stripe_number=(first-base)/m->stripe_length;
+                uint64_t physical_base=base+stripe_number*m->stripe_length;
+                unsigned data_index=mapping_profile(m)==UINT64_C(0x40) ?
+                    j/2u:j;
+                page.base=physical_base;
+                page.logical=m->logical+
+                    (stripe_number*data_stripes+data_index)*m->stripe_length;
+                uint64_t stripe_end=physical_base+m->stripe_length;
+                if(stripe_end<page.limit)page.limit=stripe_end;
+            } else {
+                page.base=base;
+                page.logical=m->logical;
+            }
+            if (page.logical < 65536) {
+                uint64_t prefix=65536-page.logical;
+                if (prefix > page.limit-page.base) prefix=page.limit-page.base;
+                reservation_window(first,page.base,page.base+prefix,&page.limit,&reserved);
             }
             if (end < page.limit)
                 page.limit=end;
@@ -1915,10 +2009,11 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
                 uint64_t other=m->stripe[sibling].physical;
                 for (unsigned n=0; n<3; ++n) {
                     uint64_t lo=mirrors[n], hi=lo+65536;
-                    if (lo >= other+m->length || hi <= other)
+                    uint64_t sibling_span=mapping_stripe_span(m);
+                    if (lo >= other+sibling_span || hi <= other)
                         continue;
                     if (lo < other) lo=other;
-                    if (hi > other+m->length) hi=other+m->length;
+                    if (hi > other+sibling_span) hi=other+sibling_span;
                     reservation_window(first, base+(lo-other), base+(hi-other),
                                        &page.limit, &reserved);
                 }
@@ -1957,7 +2052,8 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
         if(!page.have_group || page.owned!=page.advertised)return IFS_FS_CORRUPT;
         page.accounting=false;
         page.previous=start;
-        Key low={start,0,0}, high={start+(page.limit-page.base)-1,UINT8_MAX,UINT64_MAX};
+        Key low={start,0,0},
+            high={page.logical+(page.limit-page.base)-1,UINT8_MAX,UINT64_MAX};
         rc=walk(r,root.tree,NULL,NULL,low,high,false,allocation_record,&page);
         if (rc==IFS_FS_OK)
             rc=allocation_span(&page,page.limit,(page.chunk->flags & 1) ?
