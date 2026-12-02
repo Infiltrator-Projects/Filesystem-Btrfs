@@ -27,8 +27,8 @@ typedef struct {
     uint32_t file_capacity, old_count, child_count;
     uint8_t *old_index, *children;
     uint64_t children_at;
-    uint8_t *chunk_leaf;
-    uint64_t chunk_address, resize_bytes;
+    uint8_t *chunk_leaf,*chunk_child;
+    uint64_t chunk_address,chunk_child_address,resize_bytes;
 } BtrfsTransaction;
 
 static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
@@ -116,6 +116,7 @@ static void tx_close(BtrfsTransaction *tx)
     release(tx->r,tx->super);
     release(tx->r,tx->data);
     release(tx->r,tx->chunk_leaf);
+    release(tx->r,tx->chunk_child);
     release(tx->r,tx->old_index);release(tx->r,tx->children);
     release(tx->r,tx->groups);
 }
@@ -571,6 +572,11 @@ static int tx_publish(BtrfsTransaction *tx)
         if(rc!=IFS_FS_OK)return rc;
     }
     if(tx->chunk_leaf) {
+        if(tx->chunk_child) {
+            btrfs_block_digest(r->checksum_type,tx->chunk_child,r->node);
+            rc=tx_write_logical(tx,tx->chunk_child_address,r->node,2,tx->chunk_child);
+            if(rc!=IFS_FS_OK)return rc;
+        }
         btrfs_block_digest(r->checksum_type,tx->chunk_leaf,r->node);
         rc=tx_write_logical(tx,tx->chunk_address,r->node,2,tx->chunk_leaf);
         if(rc!=IFS_FS_OK)return rc;
@@ -2539,7 +2545,7 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     int rc=tx_open(&tx,r,0,false);
     if(rc!=IFS_FS_OK)goto done;
     Tree tree={le64(tx.super+88),le64(tx.super+164),3,tx.super[199]};
-    if(tree.level){rc=IFS_FS_UNSUPPORTED;goto done;}
+    if(tree.level>1){rc=IFS_FS_UNSUPPORTED;goto done;}
     const Mapping *system=NULL;
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
@@ -2555,8 +2561,32 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     uint32_t count,size;
     rc=load_node(r,tree,NULL,NULL,&tx.chunk_leaf,&count);
     if(rc!=IFS_FS_OK)goto done;
-    uint8_t *device=tx_find(tx.chunk_leaf,(Key){1,216,r->device},&size);
+    Key device_key={1,216,r->device},child_first={0},child_limit={0};
+    Tree child_tree={0};uint8_t *child_slot=NULL,*device=NULL;bool child_limited=false;
+    if(!tree.level)device=tx_find(tx.chunk_leaf,device_key,&size);
+    else {
+        if(!count){rc=IFS_FS_CORRUPT;goto done;}
+        for(uint32_t i=0;i<count;++i) {
+            uint8_t *slot=tx.chunk_leaf+101+33*i;Key first=disk_key(slot);
+            if(order(first,device_key)>0)break;
+            child_slot=slot;child_first=first;
+            child_limited=i+1<count;
+            if(child_limited)child_limit=disk_key(slot+33);
+        }
+        if(!child_slot || (child_limited && order(device_key,child_limit)>=0)) {
+            rc=IFS_FS_CORRUPT;goto done;
+        }
+        child_tree=(Tree){le64(child_slot+17),le64(child_slot+25),3,0};
+        uint32_t records;
+        rc=load_node(r,child_tree,&child_first,child_limited?&child_limit:NULL,
+                     &tx.chunk_child,&records);
+        if(rc!=IFS_FS_OK)goto done;
+        device=tx_find(tx.chunk_child,device_key,&size);
+    }
     if(!device || size!=98 || memcmp(device,tx.super+201,98)){rc=IFS_FS_UNSUPPORTED;goto done;}
+    if(tree.level && tx_mapping(r,child_tree.logical,r->node,2u)!=system) {
+        rc=IFS_FS_UNSUPPORTED;goto done;
+    }
     uint64_t start=system->logical,end=start+system->length,cursor=start,owned=0;
     uint8_t *extent=tx.leaf[TX_EXTENT];
     uint8_t *info=tx_find(tx.leaf[TX_FREE],(Key){start,198,system->length},&size);
@@ -2585,7 +2615,8 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
             rc=walk(r,r->free_space,NULL,NULL,(Key){start,0,0},(Key){next-1,UINT8_MAX,UINT64_MAX},
                     false,confirm_free_item,&range);
             if(rc!=STOP){if(rc==IFS_FS_OK)rc=IFS_FS_CORRUPT;goto done;}
-            if(!tx.chunk_address && next-cursor>=r->node)tx.chunk_address=cursor;
+            uint64_t required=(tree.level+1u)*(uint64_t)r->node;
+            if(!tx.chunk_address && next-cursor>=required)tx.chunk_address=cursor;
         }
         if(next<end)cursor=next+r->node;
     }
@@ -2597,14 +2628,30 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     if(count){first=disk_key(tx.chunk_leaf+101);first_ptr=&first;}
     rc=tx_metadata_item(&tx,tree,first_ptr,3,NULL,&old);
     if(rc!=IFS_FS_OK)goto done;
+    Key old_child={0};
+    if(tree.level) {
+        rc=tx_metadata_item(&tx,child_tree,&child_first,3,NULL,&old_child);
+        if(rc!=IFS_FS_OK)goto done;
+    }
     rc=tx_erase(&tx,TX_EXTENT,old);
-    if(rc==IFS_FS_OK)rc=tx_add_metadata_item(&tx,tx.chunk_address,0,3,tx.chunk_leaf);
+    if(rc==IFS_FS_OK && tree.level)rc=tx_erase(&tx,TX_EXTENT,old_child);
+    if(rc!=IFS_FS_OK)goto done;
+    infiltratr_store_le64(device+8,bytes);
+    if(tree.level) {
+        tx.chunk_child_address=tx.chunk_address+r->node;
+        infiltratr_store_le64(tx.chunk_child+48,tx.chunk_child_address);
+        infiltratr_store_le64(tx.chunk_child+80,tx.generation);
+        infiltratr_store_le64(child_slot+17,tx.chunk_child_address);
+        infiltratr_store_le64(child_slot+25,tx.generation);
+        rc=tx_add_metadata_item(&tx,tx.chunk_child_address,0,3,tx.chunk_child);
+        if(rc!=IFS_FS_OK)goto done;
+    }
+    infiltratr_store_le64(tx.chunk_leaf+48,tx.chunk_address);
+    infiltratr_store_le64(tx.chunk_leaf+80,tx.generation);
+    rc=tx_add_metadata_item(&tx,tx.chunk_address,tree.level,3,tx.chunk_leaf);
     if(rc!=IFS_FS_OK)goto done;
     rc=tx_group_free_runs(&tx,system);
     if(rc!=IFS_FS_OK)goto done;
-    infiltratr_store_le64(device+8,bytes);
-    infiltratr_store_le64(tx.chunk_leaf+48,tx.chunk_address);
-    infiltratr_store_le64(tx.chunk_leaf+80,tx.generation);
     tx.resize_bytes=bytes;
     rc=tx_publish(&tx);
 done:
