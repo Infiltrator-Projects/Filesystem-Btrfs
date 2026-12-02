@@ -69,12 +69,12 @@ static int tx_collect_files(BtrfsTransaction *tx)
         if(children) {
             const uint8_t *slot=original+101+33*i;
             Key first=disk_key(slot),limit;
-            Tree t={le64(slot+17),le64(slot+25),5,0};
+            Tree t={le64(slot+17),le64(slot+25),tx->old[TX_FILE].owner,0};
             if(t.generation>tx->old[TX_FILE].generation){rc=IFS_FS_CORRUPT;break;}
             if(i+1<children)limit=disk_key(slot+33);
             rc=load_node(r,t,&first,i+1<children?&limit:NULL,&source,&count);
             if(rc!=IFS_FS_OK)break;
-            if(le64(source+88)!=5)rc=IFS_FS_UNSUPPORTED;
+            if(!filesystem_tree_owner(le64(source+88)))rc=IFS_FS_UNSUPPORTED;
         }
         for(uint32_t j=0;rc==IFS_FS_OK && j<count;++j) {
             uint8_t *slot=source+101+25*j,*dest;Key k=disk_key(slot);
@@ -103,7 +103,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
        !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
        !(r->host.capabilities & IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
     if((!tx->planning && !r->host.realtime_ns) || !r->free_space.logical || r->block_groups.logical ||
-       r->files.owner!=5 || r->generation==UINT64_MAX)return IFS_FS_UNSUPPORTED;
+       !filesystem_tree_owner(r->files.owner) || r->generation==UINT64_MAX)return IFS_FS_UNSUPPORTED;
     tx->now=r->host.realtime_ns?r->host.realtime_ns(r->host.context):0;
     tx->generation=r->generation+1;
     tx->super=allocate(r,4096);
@@ -172,7 +172,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     }
     if(!tx->chunk)return IFS_FS_UNSUPPORTED;
     uint32_t bytes;
-    uint8_t *item=tx_find(roots,(Key){5,ROOT_ITEM,0},&bytes);
+    uint8_t *item=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&bytes);
     if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
     if(le64(item+208)&1)return IFS_FS_ACCESS;
     uint8_t *info=tx_find(tx->leaf[TX_FREE],(Key){tx->chunk->logical,198,tx->chunk->length},&bytes);
@@ -371,7 +371,8 @@ static int tx_publish(BtrfsTransaction *tx)
         r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,0};
     r->generation=tx->generation;
     r->roots=(Tree){tx->fresh,tx->generation,1,0};
-    r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,5,tx->leaf[TX_FILE][100]};
+    r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,
+                    tx->old[TX_FILE].owner,tx->leaf[TX_FILE][100]};
     r->free_space=(Tree){tx->fresh+TX_FREE*(uint64_t)r->node,tx->generation,10,0};
     r->stale=false;
     return IFS_FS_OK;
@@ -486,7 +487,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((dir.inode.mode & 0170000u)!=0040000u)return IFS_FS_INVALID;
-    if(dir.subvolume_stub || dir.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(dir.subvolume_stub || dir.tree.owner!=r->files.owner)return IFS_FS_UNSUPPORTED;
     /* Append-only directories may gain new names, but immutable/read-only
      * directories may not. Runtime flags do not change the tree layout. */
     if(dir.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE))return IFS_FS_ACCESS;
@@ -662,7 +663,8 @@ int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
     File f;
     int rc=resolve_followed_entry(r,existing,&f);
     if(rc!=IFS_FS_OK)return rc;
-    if(f.tree.owner!=5 || f.subvolume_stub || f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))
+    if(f.tree.owner!=r->files.owner || f.subvolume_stub ||
+       f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))
         return IFS_FS_ACCESS;
     uint32_t mode=f.inode.mode&0170000u;
     if(mode!=0100000u && mode!=0120000u)return IFS_FS_UNSUPPORTED;
@@ -680,7 +682,7 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
     if(rc!=IFS_FS_OK)return rc;
     infiltratr_store_le64(p,1);infiltratr_store_le64(p+8,tx->generation);
     infiltratr_store_le64(p+16,1);p[24]=178;
-    infiltratr_store_le64(p+25,5);infiltratr_store_le64(p+33,inode);
+    infiltratr_store_le64(p+25,r->files.owner);infiltratr_store_le64(p+33,inode);
     infiltratr_store_le64(p+41,offset);infiltratr_store_le32(p+49,1);
     if(!nodatasum) {
         unsigned width=btrfs_digest_size(r->checksum_type);
@@ -953,8 +955,9 @@ static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
         if(le64(old+21)) {
             if(hi-lo>UINT64_MAX-removed){rc=IFS_FS_CORRUPT;goto done;}
             removed+=hi-lo;
-            if(left && right)rc=tx_share_extent(&tx,key,old,53,5,5);
-            else if(!left && !right)rc=tx_drop_file_allocation(&tx,5,file.id,key.offset,old);
+            if(left && right)rc=tx_share_extent(&tx,key,old,53,r->files.owner,r->files.owner);
+            else if(!left && !right)
+                rc=tx_drop_file_allocation(&tx,r->files.owner,file.id,key.offset,old);
             if(rc!=IFS_FS_OK)goto done;
         }
         btrfs_leaf_remove(leaf,i);
@@ -1012,7 +1015,7 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
                           uint32_t bytes,bool truncate,bool relocate,bool planning)
 {
     int rc;
-    if((file.inode.mode&0170000u)!=0100000u || file.tree.owner!=5)
+    if((file.inode.mode&0170000u)!=0100000u || file.tree.owner!=r->files.owner)
         return IFS_FS_UNSUPPORTED;
     if(file.inode.flags & ((1u<<2)|(1u<<6)))return IFS_FS_ACCESS;
     if((file.inode.flags & (1u<<7)) && (truncate || offset!=file.inode.size))
@@ -1089,7 +1092,7 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
         else if(!extent[20]) {
             if(old.offset || le64(extent+8)!=file.inode.size)rc=IFS_FS_CORRUPT;
         } else if(extent_bytes!=53)rc=IFS_FS_CORRUPT;
-        else rc=tx_drop_file_allocation(&tx,5,file.id,old.offset,extent);
+        else rc=tx_drop_file_allocation(&tx,r->files.owner,file.id,old.offset,extent);
         if(rc==IFS_FS_OK)btrfs_leaf_remove(leaf,stop);
     }
     if(rc==IFS_FS_OK && allocated) {
@@ -1187,7 +1190,7 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     File f;
     int rc=resolve_followed_target(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
-    if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(f.subvolume_stub || f.tree.owner!=r->files.owner)return IFS_FS_UNSUPPORTED;
     uint64_t mutable_attributes=BTRFS_INODE_MUTABLE_ATTRIBUTES;
     if((f.inode.mode&0170000u)==0040000u)
         mutable_attributes|=BTRFS_INODE_NODATACOW;
@@ -1321,7 +1324,7 @@ static int tx_drop_link_target(BtrfsTransaction *tx,File file)
                 if(le32(slot+21)<21)return IFS_FS_CORRUPT;
                 if(extent[20]) {
                     if(le32(slot+21)!=53)return IFS_FS_UNSUPPORTED;
-                    int rc=tx_drop_file_allocation(tx,5,file.id,k.offset,extent);
+                    int rc=tx_drop_file_allocation(tx,tx->r->files.owner,file.id,k.offset,extent);
                     if(rc!=IFS_FS_OK)return rc;
                 }
             } else if(k.type!=INODE_ITEM && k.type!=XATTR_ITEM) {
@@ -1355,7 +1358,7 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
     int rc=resolve_followed_directory(r,parent,&dir);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
-    if(dir.tree.owner!=5 || dir.subvolume_stub)return IFS_FS_UNSUPPORTED;
+    if(dir.tree.owner!=r->files.owner || dir.subvolume_stub)return IFS_FS_UNSUPPORTED;
     if(dir.inode.flags&BTRFS_INODE_WRITE_PROTECTED)return IFS_FS_ACCESS;
     if(dir.inode.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
         return IFS_FS_UNSUPPORTED;
@@ -1415,7 +1418,8 @@ static int tx_path(BtrfsReader *r,const char *path,TxPath *out)
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((out->parent.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
-    if(out->parent.tree.owner!=5 || out->parent.subvolume_stub)return IFS_FS_UNSUPPORTED;
+    if(out->parent.tree.owner!=r->files.owner || out->parent.subvolume_stub)
+        return IFS_FS_UNSUPPORTED;
     if(out->parent.inode.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
         return IFS_FS_UNSUPPORTED;
     out->name=name;out->length=length;
@@ -1601,7 +1605,7 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     File f;
     int rc=resolve_followed_target(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
-    if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(f.subvolume_stub || f.tree.owner!=r->files.owner)return IFS_FS_UNSUPPORTED;
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
     uint32_t mode=f.inode.mode;
     if(property && ((mode&0170000u)!=0100000u && (mode&0170000u)!=0040000u))return IFS_FS_INVALID;
@@ -1776,7 +1780,8 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
         uint8_t *slot=file+101+25*i;
         Key k=disk_key(slot);
         if(k.type==EXTENT_DATA) {
-            rc=tx_share_extent(&tx,k,file+101+le32(slot+17),le32(slot+21),5,id);
+            rc=tx_share_extent(&tx,k,file+101+le32(slot+17),le32(slot+21),
+                               r->files.owner,id);
             if(rc!=IFS_FS_OK)goto done;
         }
         if(k.id==r->root_inode && k.type==DIR_INDEX && k.offset>=sequence) {
@@ -1799,7 +1804,7 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     if(!item || size!=24 || r->node>tx.chunk->length-le64(item) ||
        r->node>r->total-tx.used){rc=IFS_FS_CORRUPT;goto done;}
     infiltratr_store_le64(item,le64(item)+r->node);tx.used+=r->node;
-    item=tx_find(roots,(Key){5,ROOT_ITEM,0},&size);
+    item=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&size);
     if(!item || size!=439){rc=IFS_FS_UNSUPPORTED;goto done;}
     uint8_t parent_uuid[16]={0};
     if(!memcmp(item+247,parent_uuid,16) || le64(item+160)!=le64(item+239)) {
@@ -1817,7 +1822,7 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     rc=tx_insert(&tx,TX_ROOT,(Key){id,ROOT_ITEM,tx.generation},439,&item);
     if(rc!=IFS_FS_OK)goto done;
     memcpy(item,root_item,439);
-    Key refs[]={{id,ROOT_BACKREF,5},{5,156,id}};
+    Key refs[]={{id,ROOT_BACKREF,r->files.owner},{r->files.owner,156,id}};
     for(unsigned i=0;i<2;++i) {
         rc=tx_insert(&tx,TX_ROOT,refs[i],18+(uint32_t)n,&item);
         if(rc!=IFS_FS_OK)goto done;
@@ -1875,7 +1880,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     Key uuid_key={le64(item+247),251,le64(item+255)};
     item=tx_find(tx.leaf[TX_UUID],uuid_key,&size);
     if(!item || size!=8 || le64(item)!=id){rc=IFS_FS_CORRUPT;goto done;}
-    Key back={id,ROOT_BACKREF,5},forward={5,156,id};
+    Key back={id,ROOT_BACKREF,r->files.owner},forward={r->files.owner,156,id};
     uint32_t fwd_bytes;
     uint8_t *link=tx_find(roots,back,&size),*fwd=tx_find(roots,forward,&fwd_bytes);
     if(!link || size<19 || size>273 || le16(link+16)!=size-18 || !fwd ||
@@ -1892,7 +1897,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     }
     for(unsigned i=0;i<le32(roots+96);++i) {
         Key k=disk_key(roots+101+25*i);
-        if(k.id==id && ((k.type==ROOT_BACKREF && k.offset!=5) || k.type==156 ||
+        if(k.id==id && ((k.type==ROOT_BACKREF && k.offset!=r->files.owner) || k.type==156 ||
            (k.type==ROOT_ITEM && k.offset!=rootkey.offset))){rc=IFS_FS_UNSUPPORTED;goto done;}
     }
     uint32_t count;
@@ -2013,13 +2018,15 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
     /* The normal transaction path already collects and repacks level-one
      * file trees. Permit those trees for planning and execution as well;
      * tx_open still validates every child and the allocation backrefs. */
-    if(policy || r->files.level>1 || r->files.owner!=5)return IFS_FS_UNSUPPORTED;
+    if(policy || r->files.level>1 || !filesystem_tree_owner(r->files.owner))
+        return IFS_FS_UNSUPPORTED;
     bool whole=!strcmp(path,"/");
     File target;
     int rc=whole?resolve_followed_target(r,path,&target):
                  resolve_open_target(r,path,false,&target);
     if(rc!=IFS_FS_OK)return rc;
-    if(!whole && (target.tree.owner!=5 || (target.inode.mode&0170000u)!=0100000u))
+    if(!whole && (target.tree.owner!=r->files.owner ||
+       (target.inode.mode&0170000u)!=0100000u))
         return IFS_FS_UNSUPPORTED;
     /* Preflight metadata space and root ownership even for an empty volume.
      * This performs no writes and is valid on the consumer's read-only lease. */
@@ -2140,7 +2147,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     if(index==le32(roots+96)){rc=IFS_FS_NOT_FOUND;goto done;}
     Key rootkey=disk_key(roots+101+25*index);
     uint8_t *item=tx_find(roots,rootkey,&size);
-    uint8_t *source=tx_find(roots,(Key){5,ROOT_ITEM,0},&index);
+    uint8_t *source=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&index);
     if(rootkey.id!=id || rootkey.type!=ROOT_ITEM || !item || !source || size!=439 ||
        index!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
        le64(item+160)!=le64(item+239) || memcmp(item+263,source+247,16)) {
@@ -2150,9 +2157,11 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
      * operation would replace. Leave those layouts to a multi-root revert. */
     for(uint32_t i=0;i<le32(roots+96);++i) {
         Key k=disk_key(roots+101+25*i);
-        if(k.id==5 && k.type==156 && k.offset!=id){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(k.id==r->files.owner && k.type==156 && k.offset!=id) {
+            rc=IFS_FS_UNSUPPORTED;goto done;
+        }
     }
-    Key back={id,ROOT_BACKREF,5};
+    Key back={id,ROOT_BACKREF,r->files.owner};
     uint8_t *link=tx_find(roots,back,&size);
     if(!link || size<19 || size>273 || le16(link+16)!=size-18 ||
        le64(link)!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
@@ -2173,7 +2182,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
             if(collision.found || k.offset==sequence){rc=IFS_FS_EXISTS;goto done;}
         }
         if(k.type==EXTENT_DATA) {
-            rc=tx_share_extent(&tx,k,data,le32(slot+21),id,5);
+            rc=tx_share_extent(&tx,k,data,le32(slot+21),id,r->files.owner);
             if(rc!=IFS_FS_OK)goto done;
         }
     }
@@ -2184,7 +2193,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
         if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
         if(!data[20])continue;
         if(le32(slot+21)!=53){rc=IFS_FS_CORRUPT;goto done;}
-        rc=tx_drop_file_allocation(&tx,5,k.id,k.offset,data);
+        rc=tx_drop_file_allocation(&tx,r->files.owner,k.id,k.offset,data);
         if(rc!=IFS_FS_OK)goto done;
     }
     /* Keep the active root header so the CoW publisher validates its former
