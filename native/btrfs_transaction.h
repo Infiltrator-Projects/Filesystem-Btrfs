@@ -523,6 +523,67 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
     return IFS_FS_NO_SPACE;
 }
 
+static int tx_confirm_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t at,uint64_t bytes)
+{
+    uint8_t *leaf=tx->leaf[TX_EXTENT];uint64_t end=at+bytes;
+    if(!bytes || end<at || at<chunk->logical || end>chunk->logical+chunk->length)
+        return IFS_FS_CORRUPT;
+    for(unsigned i=0;i<le32(leaf+96);++i) {
+        Key key=disk_key(leaf+101+25*i);uint64_t length;
+        if(key.type!=168 && key.type!=169)continue;
+        length=key.type==169?tx->r->node:key.offset;
+        if(!length || length>UINT64_MAX-key.id)return IFS_FS_CORRUPT;
+        if(at<key.id+length && key.id<end)return IFS_FS_CORRUPT;
+    }
+    return IFS_FS_OK;
+}
+
+static int tx_find_free_logical(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes,
+                                uint64_t *logical)
+{
+    BtrfsReader *r=tx->r;uint8_t *leaf=tx->leaf[TX_FREE];uint32_t size;
+    uint8_t *info=tx_find(leaf,(Key){chunk->logical,198,chunk->length},&size);
+    if(!info || size!=8 || !bytes || bytes%r->sector)return IFS_FS_CORRUPT;
+    uint32_t flags=le32(info+4);if(flags&~1u)return IFS_FS_UNSUPPORTED;
+    if(!(flags&1u)) {
+        for(unsigned i=0;i<le32(leaf+96);++i) {
+            Key key=disk_key(leaf+101+25*i);
+            if(key.type!=199 || key.id<chunk->logical ||
+               key.id>=chunk->logical+chunk->length)continue;
+            if(!key.offset || key.id%r->sector || key.offset%r->sector ||
+               key.offset>chunk->logical+chunk->length-key.id)return IFS_FS_CORRUPT;
+            if(key.offset<bytes)continue;
+            int rc=tx_confirm_free(tx,chunk,key.id,bytes);
+            if(rc!=IFS_FS_OK)return rc;
+            *logical=key.id;return IFS_FS_OK;
+        }
+        return IFS_FS_NO_SPACE;
+    }
+    uint64_t run=0u,start=0u,cursor=chunk->logical,end=cursor+chunk->length;
+    for(unsigned i=0;i<le32(leaf+96);++i) {
+        uint8_t *slot=leaf+101+25*i;Key key=disk_key(slot);
+        if(key.type!=200 || key.id<chunk->logical || key.id>=end)continue;
+        uint64_t sectors=key.offset/r->sector;
+        if(key.id!=cursor || !key.offset || key.id%r->sector || key.offset%r->sector ||
+           key.offset>end-key.id || sectors>UINT32_MAX*UINT64_C(8) ||
+           le32(slot+21)!=(sectors+7u)/8u)return IFS_FS_CORRUPT;
+        const uint8_t *bitmap=leaf+101+le32(slot+17);
+        for(uint64_t bit=0;bit<sectors;++bit) {
+            if(bitmap[bit/8u]&(uint8_t)(1u<<(bit%8u))) {
+                if(!run)start=key.id+bit*r->sector;
+                run+=r->sector;
+                if(run>=bytes) {
+                    int rc=tx_confirm_free(tx,chunk,start,bytes);
+                    if(rc!=IFS_FS_OK)return rc;
+                    *logical=start;return IFS_FS_OK;
+                }
+            } else run=0u;
+        }
+        cursor=key.id+key.offset;
+    }
+    return cursor==end?IFS_FS_NO_SPACE:IFS_FS_CORRUPT;
+}
+
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
@@ -613,20 +674,24 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         bool linear=profile==0u || profile==UINT64_C(0x10) ||
             profile==UINT64_C(0x20) || profile==UINT64_C(0x200) ||
             profile==UINT64_C(0x400);
+        bool parity=profile==UINT64_C(0x80) || profile==UINT64_C(0x100);
         const Stripe *primary=mapping_member(m,r->device);
-        if((type!=4u && type!=5u) || !linear || !primary ||
+        if((type!=4u && type!=5u) || (!linear && !parity) || !primary ||
            m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
         bool contains=true;
         const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
+        uint64_t stripe_span=mapping_stripe_span(m);
         for(unsigned stripe=0;stripe<m->stripes;++stripe)
             for(unsigned j=0;j<2;++j)
                 if(m->stripe[stripe].physical<mirrors[j]+65536 &&
-                   mirrors[j]<m->stripe[stripe].physical+m->length)contains=false;
+                   mirrors[j]<m->stripe[stripe].physical+stripe_span)contains=false;
         if(!contains)continue;
         uint64_t metadata=(tx->trees+tx->branch_reserved)*r->node;
         bool colocate=data_bytes && (tx->snapshot || type==5u);
         if(colocate && data_bytes>UINT64_MAX-metadata)return IFS_FS_NO_SPACE;
-        placement=tx_find_free(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh);
+        placement=parity?
+            tx_find_free_logical(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh):
+            tx_find_free(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh);
         if(placement==IFS_FS_OK) {
             tx->chunk=m;
             uint64_t branch=tx->fresh+tx->trees*(uint64_t)r->node;
@@ -661,10 +726,12 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
             bool linear=profile==0u || profile==UINT64_C(0x10) ||
                 profile==UINT64_C(0x20) || profile==UINT64_C(0x200) ||
                 profile==UINT64_C(0x400);
+            bool parity=profile==UINT64_C(0x80) || profile==UINT64_C(0x100);
             const Stripe *primary=mapping_member(m,r->device);
-            if((type!=1u && type!=5u) || !linear || !primary ||
+            if((type!=1u && type!=5u) || (!linear && !parity) || !primary ||
                m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
-            placement=tx_find_free(tx,m,data_bytes,&tx->data_fresh);
+            placement=parity?tx_find_free_logical(tx,m,data_bytes,&tx->data_fresh):
+                tx_find_free(tx,m,data_bytes,&tx->data_fresh);
             if(placement==IFS_FS_OK){tx->data_chunk=m;break;}
             if(placement!=IFS_FS_NO_SPACE)return placement;
         }
@@ -913,12 +980,76 @@ static int tx_pack_indexed_tree(BtrfsTransaction *tx,unsigned tree)
 
 #include "btrfs_file_tree.h"
 
-/* SINGLE has one physical destination and DUP has two. A transaction is not
- * durable until every native replica of each newly reachable logical block
- * has been written before the superblock generation is published. */
+static int tx_write_parity(BtrfsTransaction *tx,const Mapping *mapping,uint64_t logical,
+                           uint32_t bytes,const uint8_t *data)
+{
+    BtrfsReader *r=tx->r;uint64_t profile=mapping_profile(mapping);
+    unsigned parity=profile==UINT64_C(0x100)?2u:1u;
+    unsigned data_stripes=mapping->stripes-parity;
+    while(bytes) {
+        uint64_t delta=logical-mapping->logical;
+        uint64_t stripe_number=delta/mapping->stripe_length;
+        uint64_t full=stripe_number/data_stripes;
+        uint64_t inside=delta%mapping->stripe_length;
+        unsigned data_index=(unsigned)(stripe_number%data_stripes);
+        unsigned data_stripe=(unsigned)((full+data_index)%mapping->stripes);
+        unsigned p_stripe=(unsigned)((full+data_stripes)%mapping->stripes);
+        unsigned q_stripe=(p_stripe+1u)%mapping->stripes;
+        uint32_t amount=bytes;
+        if(amount>mapping->stripe_length-inside)
+            amount=(uint32_t)(mapping->stripe_length-inside);
+        size_t allocation=(size_t)amount*3u;
+        if(!data_stripes || (amount && allocation/3u!=amount))return IFS_FS_CORRUPT;
+        uint8_t *memory=allocate(r,allocation);
+        if(!memory)return IFS_FS_NO_MEMORY;
+        uint8_t *old=memory,*p=old+amount,*q=p+amount;
+        uint64_t physical_delta=full*mapping->stripe_length+inside;
+        int rc=ifs_fs_host_read_bytes_v2(
+            &r->members[mapping->stripe[data_stripe].member].host,
+            mapping->stripe[data_stripe].physical+physical_delta,old,amount);
+        if(rc==IFS_FS_IO_ERROR)
+            rc=parity_recover(r,mapping,logical,old,amount,false);
+        if(rc==IFS_FS_OK)rc=ifs_fs_host_read_bytes_v2(
+            &r->members[mapping->stripe[p_stripe].member].host,
+            mapping->stripe[p_stripe].physical+physical_delta,p,amount);
+        if(rc==IFS_FS_OK && parity==2u)rc=ifs_fs_host_read_bytes_v2(
+            &r->members[mapping->stripe[q_stripe].member].host,
+            mapping->stripe[q_stripe].physical+physical_delta,q,amount);
+        if(rc!=IFS_FS_OK){release(r,memory);return rc;}
+        uint8_t coefficient=raid6_power(2u,data_stripes-1u-data_index);
+        for(uint32_t i=0;i<amount;++i) {
+            uint8_t change=old[i]^data[i];p[i]^=change;
+            if(parity==2u)q[i]^=raid6_multiply(change,coefficient);
+        }
+        /* RAID56 parity and its data sector form one native update unit.
+         * Fence the mounted session before the first member write: an I/O
+         * failure can leave a write-hole even though roots remain unpublished. */
+        r->stale=true;
+        rc=ifs_fs_host_write_bytes_v2(
+            &r->members[mapping->stripe[data_stripe].member].host,
+            mapping->stripe[data_stripe].physical+physical_delta,data,amount);
+        if(rc==IFS_FS_OK)rc=ifs_fs_host_write_bytes_v2(
+            &r->members[mapping->stripe[p_stripe].member].host,
+            mapping->stripe[p_stripe].physical+physical_delta,p,amount);
+        if(rc==IFS_FS_OK && parity==2u)rc=ifs_fs_host_write_bytes_v2(
+            &r->members[mapping->stripe[q_stripe].member].host,
+            mapping->stripe[q_stripe].physical+physical_delta,q,amount);
+        release(r,memory);if(rc!=IFS_FS_OK)return rc;
+        logical+=amount;data+=amount;bytes-=amount;
+    }
+    return IFS_FS_OK;
+}
+
+/* A transaction is not durable until every native replica or parity stripe
+ * of each newly reachable logical block is written before root publication. */
 static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes,
                             uint64_t kind,const void *data)
 {
+    const Mapping *mapping=mapping_at(tx->r,logical,bytes);
+    if(!mapping || !(mapping->flags&kind))return IFS_FS_CORRUPT;
+    uint64_t profile=mapping_profile(mapping);
+    if(profile==UINT64_C(0x80) || profile==UINT64_C(0x100))
+        return tx_write_parity(tx,mapping,logical,bytes,data);
     unsigned written=0;
     for(unsigned copy=0;;++copy) {
         IfsFsHostRuntimeV2 *host;

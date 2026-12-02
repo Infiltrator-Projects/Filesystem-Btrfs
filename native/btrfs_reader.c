@@ -476,7 +476,7 @@ static uint8_t raid6_divide(uint8_t value,uint8_t divisor)
 }
 
 static int parity_recover(BtrfsReader *r,const Mapping *mapping,uint64_t logical,
-                          uint8_t *out,uint32_t bytes)
+                          uint8_t *out,uint32_t bytes,bool q_only)
 {
     const uint64_t profile=mapping_profile(mapping);
     const unsigned parity=profile==UINT64_C(0x100)?2u:1u;
@@ -497,11 +497,14 @@ static int parity_recover(BtrfsReader *r,const Mapping *mapping,uint64_t logical
     const unsigned p_index=(unsigned)((full+data)%mapping->stripes);
     const unsigned q_index=(p_index+1u)%mapping->stripes;
     uint64_t physical_delta=full*mapping->stripe_length+inside;
-    int rc=ifs_fs_host_read_bytes_v2(
-        &r->members[mapping->stripe[p_index].member].host,
-        mapping->stripe[p_index].physical+physical_delta,p,bytes);
-    if(rc==IFS_FS_OK)have_p=true;
-    else if(rc!=IFS_FS_IO_ERROR){release(r,memory);return rc;}
+    int rc=IFS_FS_OK;
+    if(!q_only) {
+        rc=ifs_fs_host_read_bytes_v2(
+            &r->members[mapping->stripe[p_index].member].host,
+            mapping->stripe[p_index].physical+physical_delta,p,bytes);
+        if(rc==IFS_FS_OK)have_p=true;
+        else if(rc!=IFS_FS_IO_ERROR){release(r,memory);return rc;}
+    }
     if(parity==2u) {
         rc=ifs_fs_host_read_bytes_v2(
             &r->members[mapping->stripe[q_index].member].host,
@@ -551,12 +554,12 @@ static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
         if(!mapping || !(mapping->flags&kind))return IFS_FS_CORRUPT;
         uint64_t profile=mapping_profile(mapping);
         if((profile==UINT64_C(0x80) || profile==UINT64_C(0x100)) && copy) {
-            if(copy>1u)return IFS_FS_NOT_FOUND;
+            if(copy>(profile==UINT64_C(0x100)?2u:1u))return IFS_FS_NOT_FOUND;
             uint64_t inside=(at-mapping->logical)%mapping->stripe_length;
             uint32_t amount=remaining;
             if(amount>mapping->stripe_length-inside)
                 amount=(uint32_t)(mapping->stripe_length-inside);
-            int rc=parity_recover(r,mapping,at,destination,amount);
+            int rc=parity_recover(r,mapping,at,destination,amount,copy==2u);
             if(rc!=IFS_FS_OK)return rc;
             at+=amount;destination+=amount;remaining-=amount;continue;
         }
@@ -1229,15 +1232,18 @@ static int scrub_copies(BtrfsReader *r, Scrub *s, uint64_t at, bool metadata,
         }
     }
     if(failed && s->verified && !have_source) {
-        int rc=logical_read_copy(r,at,s->verified,length,metadata?6u:1u,1u);
-        if(rc==IFS_FS_OK && metadata) {
-            uint32_t items;Tree tree={at,generation,le64(s->verified+88),(uint8_t)level};
-            rc=node_valid(r,tree,NULL,NULL,s->verified,&items);
-        } else if(rc==IFS_FS_OK && digest &&
-                  !btrfs_digest_matches(r->checksum_type,digest,s->verified,length))
-            rc=IFS_FS_CORRUPT;
-        if(rc==IFS_FS_OK)have_source=true;
-        else if(rc!=IFS_FS_NOT_FOUND)return rc;
+        for(unsigned recovery=1u;recovery<=2u && !have_source;++recovery) {
+            int rc=logical_read_copy(r,at,s->verified,length,metadata?6u:1u,recovery);
+            if(rc==IFS_FS_OK && metadata) {
+                uint32_t items;Tree tree={at,generation,le64(s->verified+88),(uint8_t)level};
+                rc=node_valid(r,tree,NULL,NULL,s->verified,&items);
+            } else if(rc==IFS_FS_OK && digest &&
+                      !btrfs_digest_matches(r->checksum_type,digest,s->verified,length))
+                rc=IFS_FS_CORRUPT;
+            if(rc==IFS_FS_OK)have_source=true;
+            else if(rc==IFS_FS_NOT_FOUND)break;
+            else if(rc!=IFS_FS_CORRUPT)return rc;
+        }
     }
     s->errors += failed;
     if (!s->verified || !failed || !have_source)
@@ -1346,11 +1352,90 @@ static int scan_allocations(BtrfsReader *r, bool repair, uint64_t *count)
     return rc;
 }
 
+static int scrub_parity(BtrfsReader *r,bool repair,uint64_t *count)
+{
+    size_t allocation=(size_t)r->sector*4u;
+    if(r->sector && allocation/4u!=r->sector)return IFS_FS_NO_MEMORY;
+    uint8_t *memory=allocate(r,allocation);
+    if(!memory)return IFS_FS_NO_MEMORY;
+    uint8_t *scratch=memory,*p=scratch+r->sector,*q=p+r->sector,*stored=q+r->sector;
+    int rc=IFS_FS_OK;bool changed=false;
+    for(size_t map=0;map<r->mappings && rc==IFS_FS_OK;++map) {
+        const Mapping *mapping=&r->map[map];uint64_t profile=mapping_profile(mapping);
+        if(profile!=UINT64_C(0x80) && profile!=UINT64_C(0x100))continue;
+        unsigned parity=profile==UINT64_C(0x100)?2u:1u;
+        unsigned data=mapping->stripes-parity;
+        uint64_t full_count=mapping_stripe_span(mapping)/mapping->stripe_length;
+        for(uint64_t full=0;full<full_count && rc==IFS_FS_OK;++full)
+            for(uint64_t inside=0;inside<mapping->stripe_length;inside+=r->sector) {
+                if(r->host.cancelled && r->host.cancelled(r->host.context))
+                    {rc=IFS_FS_BUSY;break;}
+                memset(p,0,r->sector);memset(q,0,r->sector);
+                uint64_t physical_delta=full*mapping->stripe_length+inside;
+                for(unsigned data_index=0;data_index<data;++data_index) {
+                    unsigned stripe=(unsigned)((full+data_index)%mapping->stripes);
+                    rc=ifs_fs_host_read_bytes_v2(
+                        &r->members[mapping->stripe[stripe].member].host,
+                        mapping->stripe[stripe].physical+physical_delta,scratch,r->sector);
+                    if(rc!=IFS_FS_OK)break;
+                    uint8_t coefficient=raid6_power(2u,data-1u-data_index);
+                    for(uint32_t byte=0;byte<r->sector;++byte) {
+                        p[byte]^=scratch[byte];
+                        if(parity==2u)q[byte]^=raid6_multiply(scratch[byte],coefficient);
+                    }
+                }
+                if(rc!=IFS_FS_OK)break;
+                unsigned p_index=(unsigned)((full+data)%mapping->stripes);
+                unsigned q_index=(p_index+1u)%mapping->stripes;
+                rc=ifs_fs_host_read_bytes_v2(
+                    &r->members[mapping->stripe[p_index].member].host,
+                    mapping->stripe[p_index].physical+physical_delta,stored,r->sector);
+                if(rc!=IFS_FS_OK)break;
+                if(memcmp(stored,p,r->sector)) {
+                    ++*count;
+                    if(repair) {
+                        r->stale=true;
+                        rc=ifs_fs_host_write_bytes_v2(
+                            &r->members[mapping->stripe[p_index].member].host,
+                            mapping->stripe[p_index].physical+physical_delta,p,r->sector);
+                        if(rc!=IFS_FS_OK)break;
+                        changed=true;
+                    }
+                }
+                if(parity==2u && rc==IFS_FS_OK) {
+                    rc=ifs_fs_host_read_bytes_v2(
+                        &r->members[mapping->stripe[q_index].member].host,
+                        mapping->stripe[q_index].physical+physical_delta,stored,r->sector);
+                    if(rc!=IFS_FS_OK)break;
+                    if(memcmp(stored,q,r->sector)) {
+                        ++*count;
+                        if(repair) {
+                            r->stale=true;
+                            rc=ifs_fs_host_write_bytes_v2(
+                                &r->members[mapping->stripe[q_index].member].host,
+                                mapping->stripe[q_index].physical+physical_delta,q,r->sector);
+                            if(rc!=IFS_FS_OK)break;
+                            changed=true;
+                        }
+                    }
+                }
+            }
+    }
+    if(rc==IFS_FS_OK && changed) {
+        for(size_t member=0;member<r->member_count;++member)
+            if(r->members[member].host.flush(r->members[member].host.context))
+                {rc=IFS_FS_IO_ERROR;break;}
+        if(rc==IFS_FS_OK)r->stale=false;
+    }
+    release(r,memory);return rc;
+}
+
 int btrfs_reader_scrub(BtrfsReader *r, uint64_t *errors)
 {
     if (!r || !errors) return IFS_FS_INVALID;
     int rc = btrfs_reader_check_superblocks(r, errors);
-    return rc == IFS_FS_OK ? scan_allocations(r, false, errors) : rc;
+    if(rc==IFS_FS_OK)rc=scan_allocations(r,false,errors);
+    return rc==IFS_FS_OK?scrub_parity(r,false,errors):rc;
 }
 static int verify_device_allocations(BtrfsReader *r);
 int btrfs_reader_repair(BtrfsReader *r,uint64_t *repairs)
@@ -1394,7 +1479,8 @@ int btrfs_reader_repair(BtrfsReader *r,uint64_t *repairs)
 done:
     release(r,expected);release(r,raw);release(r,source);
     if (rc == IFS_FS_OK) rc = verify_device_allocations(r);
-    return rc == IFS_FS_OK ? scan_allocations(r, true, repairs) : rc;
+    if(rc==IFS_FS_OK)rc=scan_allocations(r,true,repairs);
+    return rc==IFS_FS_OK?scrub_parity(r,true,repairs):rc;
 }
 int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
 {
