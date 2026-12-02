@@ -459,7 +459,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE], *v;
     uint64_t id=256,index=2;
-    uint8_t inherited[4];uint32_t inherited_bytes=0;
+    uint8_t inherited[4];uint32_t inherited_bytes=0;bool have_compression=false;
     for(unsigned i=0;i<le32(leaf+96);++i) {
         Key k=disk_key(leaf+101+25*i);
         if(k.id>=256 && k.id<=UINT64_MAX-255 && k.id>id)id=k.id;
@@ -467,28 +467,41 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
             if(k.offset==UINT64_MAX){rc=IFS_FS_NO_SPACE;goto done;}
             index=k.offset+1;
         }
-        /* Inherited ACLs and security policies need their own metadata
-         * items in the same transaction. Preserve them on such parents. */
+        /* Ordinary user, trusted, security and access-ACL xattrs are not
+         * inherited by Btrfs.  Inspect every packed record so hash collisions
+         * cannot hide the two native policies which do inherit. */
         if(!linked && k.id==dir.id && k.type==XATTR_ITEM) {
             uint8_t *slot=leaf+101+25*i;
             uint32_t size=le32(slot+21);
-            const uint8_t *prop=leaf+101+le32(slot+17);
-            /* Do not silently omit inherited ACLs or another security
-             * policy. The sole currently supported inherited xattr is
-             * the native compression property. */
-            if(size<30 || prop[29]!=8 || le16(prop+27)!=sizeof(compression_key)-1 ||
-               le16(prop+25)>sizeof(inherited) ||
-               size!=30u+le16(prop+27)+le16(prop+25) ||
-               memcmp(prop+30,compression_key,sizeof(compression_key)-1) ||
-               k.offset!=btrfs_name_hash((const uint8_t*)compression_key,sizeof(compression_key)-1)) {
-                rc=IFS_FS_UNSUPPORTED;goto done;
-            }
-            if(type!=IFS_FS_ENTRY_LINK) {
-                inherited_bytes=le16(prop+25);
-                if(tx_compression_value(prop+30+sizeof(compression_key)-1,inherited_bytes)<0) {
+            const uint8_t *prop=leaf+101+le32(slot+17),*end=prop+size;
+            while(prop<end) {
+                if((size_t)(end-prop)<30u){rc=IFS_FS_CORRUPT;goto done;}
+                uint32_t value=le16(prop+25),key_bytes=le16(prop+27);
+                if(!key_bytes || key_bytes>255u || prop[29]!=8 ||
+                   key_bytes>(size_t)(end-prop)-30u ||
+                   value>(size_t)(end-prop)-30u-key_bytes ||
+                   btrfs_name_hash(prop+30,key_bytes)!=k.offset) {
                     rc=IFS_FS_CORRUPT;goto done;
                 }
-                memcpy(inherited,prop+30+sizeof(compression_key)-1,inherited_bytes);
+                const uint8_t *key=prop+30,*data=key+key_bytes;
+                if(type!=IFS_FS_ENTRY_LINK &&
+                   key_bytes==sizeof("system.posix_acl_default")-1 &&
+                   !memcmp(key,"system.posix_acl_default",key_bytes)) {
+                    /* Default ACL inheritance must adjust the child's mode
+                     * and create access/default ACL records atomically. */
+                    rc=IFS_FS_UNSUPPORTED;goto done;
+                }
+                if(type!=IFS_FS_ENTRY_LINK &&
+                   key_bytes==sizeof(compression_key)-1 &&
+                   !memcmp(key,compression_key,key_bytes)) {
+                    if(have_compression || value>sizeof(inherited) ||
+                       tx_compression_value(data,value)<0) {
+                        rc=IFS_FS_CORRUPT;goto done;
+                    }
+                    have_compression=true;inherited_bytes=value;
+                    memcpy(inherited,data,value);
+                }
+                prop=data+value;
             }
         }
     }
