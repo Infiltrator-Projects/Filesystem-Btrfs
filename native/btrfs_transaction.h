@@ -1195,6 +1195,20 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
         if(update->attributes&~BTRFS_INODE_FLAG_MASK)return IFS_FS_INVALID;
         if((update->attributes&BTRFS_INODE_DIRSYNC) &&
            (f.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
+        uint32_t cow_change=(update->attributes^current)&
+            (BTRFS_INODE_NODATACOW|BTRFS_INODE_NODATASUM);
+        if(cow_change && (f.inode.mode&0170000u)==0100000u) {
+            /* Linux exposes NOCOW as one file attribute. On an empty regular
+             * file it sets or clears both native bits because checksummed
+             * NOCOW data is not a valid Btrfs layout. */
+            if(f.inode.size)return IFS_FS_UNSUPPORTED;
+            bool nocow=(update->attributes&BTRFS_INODE_NODATACOW)!=0;
+            bool nodatasum=(update->attributes&BTRFS_INODE_NODATASUM)!=0;
+            if(nocow!=nodatasum)return IFS_FS_INVALID;
+            mutable_attributes|=BTRFS_INODE_NODATACOW|BTRFS_INODE_NODATASUM;
+        } else if(cow_change && (f.inode.mode&0170000u)!=0040000u) {
+            return IFS_FS_UNSUPPORTED;
+        }
         /* Data COW, checksum, compression, preallocation and internal root
          * flags describe an existing file layout and require dedicated
          * operations. A directory has no data extents, so its NODATACOW bit
