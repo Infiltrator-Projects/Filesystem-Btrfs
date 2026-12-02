@@ -250,6 +250,191 @@ static int tx_flatten_tree(BtrfsReader *r,Tree tree,uint8_t **out,uint32_t *capa
     *out=flat;*capacity=bytes;return IFS_FS_OK;
 }
 
+static uint64_t tx_ref_hash(const uint8_t *ref)
+{
+    uint64_t high=(uint32_t)~btrfs_crc32c(ref,8);
+    return (high<<31)^(uint32_t)~btrfs_crc32c(ref+8,16);
+}
+
+/* A shared data backreference names the leaf containing one or more file
+ * extent items. Before replacing that leaf, convert each unaccounted item to
+ * its stable root/inode/file-offset reference. This preserves foreign
+ * snapshot and reflink ownership when the transaction republishes leaves at
+ * new logical addresses. */
+static int tx_normalize_shared_extent(BtrfsTransaction *tx,uint64_t owner,uint64_t parent,
+                                      Key file,const uint8_t *extent,uint32_t occurrence)
+{
+    BtrfsReader *r=tx->r;
+    if(!extent[20])return IFS_FS_OK;
+    if(le64(extent+21)==0)return IFS_FS_OK;
+    if(extent[20]>2 || le64(extent+37)>file.offset)return IFS_FS_UNSUPPORTED;
+    uint64_t at=le64(extent+21),bytes=le64(extent+29),base=file.offset-le64(extent+37);
+    Key allocation={at,168,bytes};uint32_t size;
+    uint8_t *leaf=tx->leaf[TX_EXTENT],*item=tx_find(leaf,allocation,&size);
+    if(!item || size<24 || le64(item+16)!=1 || !le64(item))return IFS_FS_UNSUPPORTED;
+    uint64_t total=0,ordinary=0;uint32_t shared_inline=0;
+    Key shared_external={0};
+    for(uint32_t pos=24;pos<size;) {
+        uint32_t count,span;
+        if(item[pos]==178) {
+            span=29;
+            if(span>size-pos || !(count=le32(item+pos+25)))return IFS_FS_UNSUPPORTED;
+            if(le64(item+pos+1)==owner &&
+               le64(item+pos+9)==file.id && le64(item+pos+17)==base) {
+                if(ordinary>UINT64_MAX-count)return IFS_FS_CORRUPT;
+                ordinary+=count;
+            }
+        } else if(item[pos]==184) {
+            span=13;
+            if(span>size-pos || !(count=le32(item+pos+9)))return IFS_FS_UNSUPPORTED;
+            if(le64(item+pos+1)==parent) {
+                if(shared_inline || shared_external.type)return IFS_FS_CORRUPT;
+                shared_inline=pos;
+            }
+        } else return IFS_FS_UNSUPPORTED;
+        if(total>UINT64_MAX-count)return IFS_FS_CORRUPT;
+        total+=count;pos+=span;
+    }
+    for(uint32_t i=0;i<le32(leaf+96);++i) {
+        uint8_t *slot=leaf+101+25*i;Key key=disk_key(slot);
+        if(key.id!=at || (key.type!=178 && key.type!=184))continue;
+        uint32_t length=le32(slot+21),count;
+        const uint8_t *ref=leaf+101+le32(slot+17);
+        if(key.type==178) {
+            if(length!=28 || !(count=le32(ref+24)))return IFS_FS_UNSUPPORTED;
+            if(le64(ref)==owner && le64(ref+8)==file.id &&
+               le64(ref+16)==base) {
+                if(ordinary>UINT64_MAX-count)return IFS_FS_CORRUPT;
+                ordinary+=count;
+            }
+        } else {
+            if(length!=4 || !(count=le32(ref)))return IFS_FS_UNSUPPORTED;
+            if(key.offset==parent) {
+                if(shared_inline || shared_external.type)return IFS_FS_CORRUPT;
+                shared_external=key;
+            }
+        }
+        if(total>UINT64_MAX-count)return IFS_FS_CORRUPT;
+        total+=count;
+    }
+    if(total!=le64(item))return IFS_FS_UNSUPPORTED;
+    if(ordinary>=occurrence)return IFS_FS_OK;
+    if(ordinary+1u!=occurrence || (!shared_inline && !shared_external.type))
+        return IFS_FS_UNSUPPORTED;
+    if(shared_inline) {
+        uint32_t count=le32(item+shared_inline+9);
+        if(count>1)infiltratr_store_le32(item+shared_inline+9,count-1);
+        else {
+            uint8_t *copy=allocate(r,size-13);
+            if(!copy)return IFS_FS_NO_MEMORY;
+            memcpy(copy,item,shared_inline);
+            memcpy(copy+shared_inline,item+shared_inline+13,size-shared_inline-13);
+            btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,allocation.id,
+                                                   allocation.type,allocation.offset));
+            int rc=tx_insert(tx,TX_EXTENT,allocation,size-13,&item);
+            if(rc==IFS_FS_OK)memcpy(item,copy,size-13);
+            release(r,copy);if(rc!=IFS_FS_OK)return rc;
+        }
+    } else {
+        uint8_t *ref=tx_find(leaf,shared_external,&size);
+        if(!ref || size!=4)return IFS_FS_CORRUPT;
+        uint32_t count=le32(ref);
+        if(count>1)infiltratr_store_le32(ref,count-1);
+        else btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,shared_external.id,
+            shared_external.type,shared_external.offset));
+    }
+    item=tx_find(leaf,allocation,&size);
+    if(!item)return IFS_FS_CORRUPT;
+    for(uint32_t pos=24;pos<size;) {
+        uint32_t span=item[pos]==178?29u:item[pos]==184?13u:0u;
+        if(!span || span>size-pos)return IFS_FS_CORRUPT;
+        if(item[pos]==178 && le64(item+pos+1)==owner &&
+           le64(item+pos+9)==file.id && le64(item+pos+17)==base) {
+            uint32_t count=le32(item+pos+25);
+            if(count==UINT32_MAX)return IFS_FS_NO_SPACE;
+            infiltratr_store_le32(item+pos+25,count+1);return IFS_FS_OK;
+        }
+        pos+=span;
+    }
+    uint8_t ordinary_ref[28];
+    infiltratr_store_le64(ordinary_ref,owner);
+    infiltratr_store_le64(ordinary_ref+8,file.id);
+    infiltratr_store_le64(ordinary_ref+16,base);infiltratr_store_le32(ordinary_ref+24,1);
+    Key refkey={at,178,tx_ref_hash(ordinary_ref)};
+    for(;;) {
+        uint8_t *ref=tx_find(leaf,refkey,&size);
+        if(!ref)break;
+        if(size==28 && !memcmp(ref,ordinary_ref,24)) {
+            uint32_t count=le32(ref+24);
+            if(count==UINT32_MAX)return IFS_FS_NO_SPACE;
+            infiltratr_store_le32(ref+24,count+1);return IFS_FS_OK;
+        }
+        if(refkey.offset==UINT64_MAX)return IFS_FS_NO_SPACE;
+        ++refkey.offset;
+    }
+    uint8_t *ref;int rc=tx_insert(tx,TX_EXTENT,refkey,28,&ref);
+    if(rc==IFS_FS_OK)memcpy(ref,ordinary_ref,28);
+    return rc;
+}
+
+static int tx_normalize_shared_leaf(BtrfsTransaction *tx,uint64_t owner,uint64_t parent,
+                                    const uint8_t *leaf,uint32_t count,const uint8_t *flat)
+{
+    for(uint32_t i=0;i<count;++i) {
+        const uint8_t *slot=leaf+101+25*i;Key file=disk_key(slot);
+        if(file.type!=EXTENT_DATA)continue;
+        uint32_t bytes=le32(slot+21);const uint8_t *extent=leaf+101+le32(slot+17);
+        if(bytes<21)return IFS_FS_CORRUPT;
+        if(!extent[20] || (bytes==53 && !le64(extent+21)))continue;
+        if(bytes!=53 || le64(extent+37)>file.offset)return IFS_FS_UNSUPPORTED;
+        uint32_t occurrence=1;
+        for(uint32_t j=0;j<le32(flat+96);++j) {
+            const uint8_t *other_slot=flat+101+25*j;Key other=disk_key(other_slot);
+            if(!order(other,file))break;
+            if(other.type!=EXTENT_DATA || other.id!=file.id)continue;
+            uint32_t other_bytes=le32(other_slot+21);
+            const uint8_t *other_extent=flat+101+le32(other_slot+17);
+            if(other_bytes==53 && le64(other_extent+21)==le64(extent+21) &&
+               le64(other_extent+29)==le64(extent+29) &&
+               le64(other_extent+37)<=other.offset &&
+               other.offset-le64(other_extent+37)==file.offset-le64(extent+37))
+                ++occurrence;
+        }
+        int rc=tx_normalize_shared_extent(tx,owner,parent,file,extent,occurrence);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    return IFS_FS_OK;
+}
+
+static int tx_normalize_tree_backrefs(BtrfsTransaction *tx,Tree tree,const uint8_t *flat)
+{
+    BtrfsReader *r=tx->r;uint8_t *leaf=NULL;uint32_t count;int rc;
+    uint8_t *index=NULL;uint32_t children;
+    rc=load_node(r,tree,NULL,NULL,&index,&children);
+    if(rc!=IFS_FS_OK)return rc;
+    if(!tree.level) {
+        rc=tx_normalize_shared_leaf(tx,tree.owner,tree.logical,index,children,flat);
+        release(r,index);return rc;
+    }
+    if(tree.level!=1 || !children){release(r,index);return IFS_FS_UNSUPPORTED;}
+    for(uint32_t i=0;i<children;++i) {
+        uint8_t *slot=index+101+33*i;Key first=disk_key(slot),limit;
+        Tree child={le64(slot+17),le64(slot+25),tree.owner,0};
+        if(i+1<children)limit=disk_key(slot+33);
+        rc=load_node(r,child,&first,i+1<children?&limit:NULL,&leaf,&count);
+        if(rc==IFS_FS_OK)rc=tx_normalize_shared_leaf(tx,tree.owner,child.logical,
+                                                      leaf,count,flat);
+        release(r,leaf);leaf=NULL;
+        if(rc!=IFS_FS_OK){release(r,index);return rc;}
+    }
+    release(r,index);return rc;
+}
+
+static int tx_normalize_shared_backrefs(BtrfsTransaction *tx)
+{
+    return tx_normalize_tree_backrefs(tx,tx->old[TX_FILE],tx->leaf[TX_FILE]);
+}
+
 static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes,
                         uint64_t *logical)
 {
@@ -339,6 +524,8 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     }
     if(!tx->compact_only) {
         rc=tx_collect_files(tx);
+        if(rc!=IFS_FS_OK)return rc;
+        rc=tx_normalize_shared_backrefs(tx);
         if(rc!=IFS_FS_OK)return rc;
     }
     uint8_t *roots=tx->leaf[TX_ROOT];
@@ -2160,11 +2347,6 @@ done:
     return rc;
 }
 
-static uint64_t tx_ref_hash(const uint8_t *ref)
-{
-    uint64_t high=(uint32_t)~btrfs_crc32c(ref,8);
-    return (high<<31)^(uint32_t)~btrfs_crc32c(ref+8,16);
-}
 static int tx_share_extent(BtrfsTransaction *tx,Key file,const uint8_t *p,uint32_t length,
                            uint64_t source_root,uint64_t destination_root)
 {
@@ -2386,7 +2568,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     if(!r || id<256 || id>UINT64_MAX-255)return IFS_FS_INVALID;
     BtrfsTransaction tx={.snapshot=true};
     int rc=tx_open(&tx,r,0,true);
-    uint8_t *snapshot=NULL;
+    uint8_t *snapshot=NULL,*snapshot_flat=NULL;
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *roots=tx.leaf[TX_ROOT];
     Key rootkey;uint32_t size;
@@ -2426,6 +2608,11 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     rc=load_node(r,tree,NULL,NULL,&snapshot,&count);
     if(rc!=IFS_FS_OK)goto done;
     if(le64(snapshot+88)!=id){rc=IFS_FS_UNSUPPORTED;goto done;}
+    uint32_t snapshot_capacity;
+    rc=tx_flatten_tree(r,tree,&snapshot_flat,&snapshot_capacity);
+    if(rc!=IFS_FS_OK)goto done;
+    rc=tx_normalize_tree_backrefs(&tx,tree,snapshot_flat);
+    if(rc!=IFS_FS_OK)goto done;
     uint32_t snapshot_blocks=1;
     if(!tree.level)rc=tx_drop_snapshot_leaf(&tx,snapshot,count,id);
     else {
@@ -2470,7 +2657,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     if(rc!=IFS_FS_OK)goto done;
     rc=tx_publish(&tx);
 done:
-    release(r,snapshot);tx_close(&tx);
+    release(r,snapshot_flat);release(r,snapshot);tx_close(&tx);
     return rc;
 }
 
@@ -2702,6 +2889,8 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     uint64_t sequence=le64(link+8);
     uint32_t restored_capacity;
     rc=tx_flatten_tree(r,snap.tree,&restored,&restored_capacity);
+    if(rc!=IFS_FS_OK)goto done;
+    rc=tx_normalize_tree_backrefs(&tx,snap.tree,restored);
     if(rc!=IFS_FS_OK)goto done;
     uint32_t count=le32(restored+96);
     DirectorySearch collision={.match=name,.length=n};
