@@ -1050,6 +1050,7 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     uint64_t size=truncate?offset:(end>file.inode.size?end:file.inode.size);
     uint64_t allocated=0;
     if(relocate || size>=r->sector || size+21u>r->node/2) {
+        if(size>UINT64_MAX-(r->sector-1u))return IFS_FS_UNSUPPORTED;
         bool nodatasum=(file.inode.flags&BTRFS_INODE_NODATASUM)!=0;
         unsigned width=btrfs_digest_size(r->checksum_type);
         if((!nodatasum && !width) ||
