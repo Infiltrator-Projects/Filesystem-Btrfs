@@ -1591,7 +1591,8 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
      * uses an empty value to remove the native ACL, matching the existing
      * empty compression-property reset without taking that meaning away
      * from ordinary user xattrs, where zero-length values are valid. */
-    bool erase=!bytes && (access || def || property);
+    bool delete_request=!bytes && (access || def || property);
+    bool erase=delete_request;
     int policy=property?tx_compression_value(data,bytes):0;
     if(property && policy<0)return IFS_FS_INVALID;
     if(!access && !def && !property && !(n>5 && !memcmp(key,"user.",5)) &&
@@ -1615,6 +1616,18 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
         if(bytes) {
             rc=tx_acl_mode(data,bytes,&mode);
             if(rc!=IFS_FS_OK)return rc;
+            if(access) {
+                bool extended=false;
+                const uint8_t *acl=data;
+                for(uint32_t i=4;i<bytes;i+=8) {
+                    unsigned tag=le16(acl+i);
+                    if(tag==2 || tag==8 || tag==16)extended=true;
+                }
+                /* The VFS represents a three-entry access ACL entirely in
+                 * inode mode bits. Btrfs removes any old ACL xattr rather
+                 * than retaining a redundant native record. */
+                if(!extended)erase=true;
+            }
         }
     }
     BtrfsTransaction tx={0};
@@ -1636,8 +1649,8 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
         }
         pos+=30+k+value;
     }
-    if(erase && flags==1){rc=IFS_FS_INVALID;goto done;}
-    if(erase && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
+    if(delete_request && flags==1){rc=IFS_FS_INVALID;goto done;}
+    if(delete_request && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
     if(flags==1 && remove){rc=IFS_FS_EXISTS;goto done;}
     if(flags==2 && !remove){rc=IFS_FS_NOT_FOUND;goto done;}
     uint32_t keep=size-remove,append=erase?0:30+(uint32_t)n+bytes;
