@@ -1118,6 +1118,43 @@ static void tx_store_time(uint8_t *field,int64_t ns)
     infiltratr_store_le64(field,(uint64_t)seconds);
     infiltratr_store_le32(field+8,(uint32_t)remainder);
 }
+static int tx_chmod_acl(BtrfsTransaction *tx,uint64_t inode,uint32_t mode)
+{
+    static const char key[]="system.posix_acl_access";
+    uint32_t size;
+    uint8_t *item=tx_find(tx->leaf[TX_FILE],(Key){inode,XATTR_ITEM,
+        btrfs_name_hash((const uint8_t*)key,sizeof(key)-1)},&size);
+    if(!item)return IFS_FS_CORRUPT;
+    unsigned found=0;
+    for(uint32_t pos=0;pos<size;) {
+        uint8_t *record=item+pos;
+        if(size-pos<30u)return IFS_FS_CORRUPT;
+        uint32_t value=le16(record+25),name=le16(record+27);
+        if(!name || name>255u || name>size-pos-30u ||
+           value>size-pos-30u-name || record[29]!=8 ||
+           btrfs_name_hash(record+30,name)!=
+               btrfs_name_hash((const uint8_t*)key,sizeof(key)-1))
+            return IFS_FS_CORRUPT;
+        if(name==sizeof(key)-1 && !memcmp(record+30,key,name)) {
+            if(++found!=1)return IFS_FS_CORRUPT;
+            uint8_t *acl=record+30+name;uint32_t checked=mode;
+            int rc=tx_acl_mode(acl,value,&checked);
+            if(rc!=IFS_FS_OK)return IFS_FS_CORRUPT;
+            bool mask=false;
+            for(uint32_t i=4;i<value;i+=8)if(le16(acl+i)==16)mask=true;
+            for(uint32_t i=4;i<value;i+=8) {
+                unsigned tag=le16(acl+i),permission=le16(acl+i+2);
+                if(tag==1)permission=(mode>>6)&7u;
+                else if(tag==16 || (tag==4 && !mask))permission=(mode>>3)&7u;
+                else if(tag==32)permission=mode&7u;
+                infiltratr_store_le16(acl+i+2,(uint16_t)permission);
+            }
+            infiltratr_store_le64(record+17,tx->generation);
+        }
+        pos+=30u+name+value;
+    }
+    return found?IFS_FS_OK:IFS_FS_CORRUPT;
+}
 int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadataV2 *update)
 {
     if(!r || !update || update->structure_bytes<sizeof(*update) ||
@@ -1140,6 +1177,7 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if((update->mask&~IFS_FS_METADATA_ATTRIBUTES) &&
        (f.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE|BTRFS_INODE_APPEND)))
         return IFS_FS_ACCESS;
+    bool chmod_acl=false;
     if(update->mask&IFS_FS_METADATA_MODE) {
         uint32_t type=update->mode&0170000u;
         if((update->mode&~0177777u) || (type && type!=(f.inode.mode&0170000u)))
@@ -1147,8 +1185,8 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
         /* An extended ACL needs its group mask updated with chmod. */
         uint32_t bytes;
         rc=btrfs_reader_get_acl(r,path,NULL,0,&bytes);
-        if(rc==IFS_FS_OK || rc==IFS_FS_NO_SPACE)return IFS_FS_UNSUPPORTED;
-        if(rc!=IFS_FS_NOT_FOUND)return rc;
+        if(rc==IFS_FS_OK || rc==IFS_FS_NO_SPACE)chmod_acl=true;
+        else if(rc!=IFS_FS_NOT_FOUND)return rc;
     }
     BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,false);
@@ -1160,6 +1198,10 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if(update->mask&IFS_FS_METADATA_MODIFIED)tx_store_time(item+136,update->modified_ns);
     if(update->mask&IFS_FS_METADATA_ACCESSED)tx_store_time(item+112,update->accessed_ns);
     if(update->mask&IFS_FS_METADATA_CHANGED)tx_store_time(item+124,update->changed_ns);
+    if(chmod_acl) {
+        rc=tx_chmod_acl(&tx,f.id,update->mode);
+        if(rc!=IFS_FS_OK)goto done;
+    }
     if(update->mask&IFS_FS_METADATA_MODE)
         infiltratr_store_le32(item+52,(f.inode.mode&0170000u)|(update->mode&07777u));
     if(update->mask&IFS_FS_METADATA_OWNER)infiltratr_store_le32(item+44,update->owner);
