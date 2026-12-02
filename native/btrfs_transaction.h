@@ -427,6 +427,42 @@ static int tx_file_compression(BtrfsReader *r,File file,unsigned *codec)
     return IFS_FS_OK;
 }
 
+static int tx_acl_mode(const uint8_t *data,uint32_t bytes,uint32_t *mode);
+static int tx_inherit_acl(uint8_t *data,uint32_t bytes,uint32_t *mode,bool *extended)
+{
+    uint32_t checked=*mode;
+    int rc=tx_acl_mode(data,bytes,&checked);
+    if(rc!=IFS_FS_OK)return rc;
+    bool have_mask=false;
+    *extended=false;
+    for(uint32_t i=4;i<bytes;i+=8) {
+        unsigned tag=le16(data+i);
+        if(tag==16)have_mask=true;
+        if(tag==2 || tag==8 || tag==16)*extended=true;
+    }
+    for(uint32_t i=4;i<bytes;i+=8) {
+        unsigned tag=le16(data+i),permission=le16(data+i+2);
+        if(tag==1)permission&=(*mode>>6)&7u;
+        else if(tag==16 || (tag==4 && !have_mask))permission&=(*mode>>3)&7u;
+        else if(tag==32)permission&=*mode&7u;
+        infiltratr_store_le16(data+i+2,(uint16_t)permission);
+    }
+    return tx_acl_mode(data,bytes,mode);
+}
+static int tx_append_xattr(BtrfsTransaction *tx,uint64_t inode,const char *key,
+                           const uint8_t *data,uint32_t bytes)
+{
+    uint32_t n=(uint32_t)strlen(key);uint8_t *p;
+    int rc=tx_append_record(tx,(Key){inode,XATTR_ITEM,
+        btrfs_name_hash((const uint8_t*)key,n)},30u+n+bytes,&p);
+    if(rc!=IFS_FS_OK)return rc;
+    infiltratr_store_le64(p+17,tx->generation);
+    infiltratr_store_le16(p+25,(uint16_t)bytes);
+    infiltratr_store_le16(p+27,(uint16_t)n);p[29]=8;
+    memcpy(p+30,key,n);if(bytes)memcpy(p+30+n,data,bytes);
+    return IFS_FS_OK;
+}
+
 static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const char *target,
                           const File *linked)
 {
@@ -454,12 +490,16 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     DirectorySearch existing={.match=base,.length=(uint32_t)n};
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&existing);
     if(rc!=IFS_FS_OK || existing.found)return rc!=IFS_FS_OK?rc:IFS_FS_EXISTS;
+    uint8_t *default_acl=NULL,*access_acl=NULL;uint32_t acl_bytes=0;
     BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,false);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE], *v;
     uint64_t id=256,index=2;
     uint8_t inherited[4];uint32_t inherited_bytes=0;bool have_compression=false;
+    uint32_t child_mode=type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
+        (0040755u|(dir.inode.mode&02000u)):0100644u;
+    bool access_extended=false;
     for(unsigned i=0;i<le32(leaf+96);++i) {
         Key k=disk_key(leaf+101+25*i);
         if(k.id>=256 && k.id<=UINT64_MAX-255 && k.id>id)id=k.id;
@@ -487,9 +527,10 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
                 if(type!=IFS_FS_ENTRY_LINK &&
                    key_bytes==sizeof("system.posix_acl_default")-1 &&
                    !memcmp(key,"system.posix_acl_default",key_bytes)) {
-                    /* Default ACL inheritance must adjust the child's mode
-                     * and create access/default ACL records atomically. */
-                    rc=IFS_FS_UNSUPPORTED;goto done;
+                    if(default_acl || !value){rc=IFS_FS_CORRUPT;goto done;}
+                    default_acl=allocate(r,value);
+                    if(!default_acl){rc=IFS_FS_NO_MEMORY;goto done;}
+                    memcpy(default_acl,data,value);acl_bytes=value;
                 }
                 if(type!=IFS_FS_ENTRY_LINK &&
                    key_bytes==sizeof(compression_key)-1 &&
@@ -504,6 +545,13 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
                 prop=data+value;
             }
         }
+    }
+    if(default_acl) {
+        access_acl=allocate(r,acl_bytes);
+        if(!access_acl){rc=IFS_FS_NO_MEMORY;goto done;}
+        memcpy(access_acl,default_acl,acl_bytes);
+        rc=tx_inherit_acl(access_acl,acl_bytes,&child_mode,&access_extended);
+        if(rc!=IFS_FS_OK)goto done;
     }
     Key dirkey={dir.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)base,n)};
     uint32_t size;
@@ -534,8 +582,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
         infiltratr_store_le32(v+40,1);infiltratr_store_le32(v+44,dir.inode.uid);
         infiltratr_store_le32(v+48,dir.inode.gid);
         infiltratr_store_le64(v+16,target_bytes);infiltratr_store_le64(v+24,target_bytes);
-        infiltratr_store_le32(v+52,type==IFS_FS_ENTRY_LINK?0120777u:type==IFS_FS_ENTRY_DIRECTORY?
-            (0040755u|(dir.inode.mode&02000u)):0100644u);
+        infiltratr_store_le32(v+52,child_mode);
         infiltratr_store_le64(v+72,1);
         if(type!=IFS_FS_ENTRY_LINK)infiltratr_store_le64(v+64,dir.inode.flags&BTRFS_COMPRESSION_FLAGS);
         for(unsigned i=0;i<4;++i) {
@@ -543,14 +590,16 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
             infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
         }
         if(inherited_bytes) {
-            const uint32_t nkey=sizeof(compression_key)-1;
-            rc=tx_insert(&tx,TX_FILE,(Key){id,XATTR_ITEM,
-                btrfs_name_hash((const uint8_t*)compression_key,nkey)},30+nkey+inherited_bytes,&v);
+            rc=tx_append_xattr(&tx,id,compression_key,inherited,inherited_bytes);
             if(rc!=IFS_FS_OK)goto done;
-            infiltratr_store_le64(v+17,tx.generation);
-            infiltratr_store_le16(v+25,(uint16_t)inherited_bytes);
-            infiltratr_store_le16(v+27,(uint16_t)nkey);v[29]=8;
-            memcpy(v+30,compression_key,nkey);memcpy(v+30+nkey,inherited,inherited_bytes);
+        }
+        if(access_extended) {
+            rc=tx_append_xattr(&tx,id,"system.posix_acl_access",access_acl,acl_bytes);
+            if(rc!=IFS_FS_OK)goto done;
+        }
+        if(default_acl && type==IFS_FS_ENTRY_DIRECTORY) {
+            rc=tx_append_xattr(&tx,id,"system.posix_acl_default",default_acl,acl_bytes);
+            if(rc!=IFS_FS_OK)goto done;
         }
         if(target) {
             rc=tx_insert(&tx,TX_FILE,(Key){id,EXTENT_DATA,0},21+(uint32_t)target_bytes,&v);
@@ -585,6 +634,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     }
     rc=tx_publish(&tx);
 done:
+    release(r,access_acl);release(r,default_acl);
     tx_close(&tx);
     return rc;
 }
