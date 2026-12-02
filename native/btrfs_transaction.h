@@ -1012,7 +1012,9 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     if((file.inode.flags&BTRFS_INODE_NODATACOW) &&
        !(file.inode.flags&BTRFS_INODE_NODATASUM))return IFS_FS_CORRUPT;
     /* SYNC is already satisfied by the durable Common transaction. NODUMP
-     * and NOATIME do not alter file-data layout. NODATACOW data may still
+     * and NOATIME do not alter file-data layout. PREALLOC extents are split
+     * by the window writer so only the written range becomes regular data.
+     * NODATACOW data may still
      * acquire a private CoW extent when its allocation cannot be overwritten
      * safely (the same rule used after snapshots); the inode retains its
      * native NODATACOW policy and the replacement extent remains NODATASUM. */
