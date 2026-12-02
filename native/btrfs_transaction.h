@@ -1436,12 +1436,12 @@ static int tx_parent_delta(BtrfsTransaction *tx,uint64_t id,int delta)
     tx_store_time(p+124,(int64_t)tx->now);tx_store_time(p+136,(int64_t)tx->now);
     return IFS_FS_OK;
 }
-static int tx_check_ancestry(uint8_t *leaf,uint64_t moved,uint64_t parent)
+static int tx_check_ancestry(uint8_t *leaf,uint64_t root,uint64_t moved,uint64_t parent)
 {
     uint32_t count=le32(leaf+96);
     for(uint32_t depth=0;depth<=count;++depth) {
         if(parent==moved)return IFS_FS_INVALID;
-        if(parent==256)return IFS_FS_OK;
+        if(parent==root)return IFS_FS_OK;
         uint32_t index=btrfs_slot_index(leaf,parent,12,0);
         if(index==count)return IFS_FS_CORRUPT;
         Key ref=disk_key(leaf+101+25*index);
@@ -1485,7 +1485,7 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *leaf=tx.leaf[TX_FILE],*p;
     if((f.inode.mode&0170000u)==0040000u) {
-        rc=tx_check_ancestry(leaf,f.id,to.parent.id);
+        rc=tx_check_ancestry(leaf,r->root_inode,f.id,to.parent.id);
         if(rc!=IFS_FS_OK)goto done;
     }
     uint64_t seq=replacing?to.entry.sequence:from.entry.sequence;
