@@ -1131,7 +1131,7 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
     if(!r || (!truncate && bytes && !source) || bytes>UINT64_MAX-offset)
         return IFS_FS_INVALID;
     File f;
-    int rc=resolve_followed_entry(r,path,&f);
+    int rc=resolve_open_target(r,path,false,&f);
     return rc==IFS_FS_OK ? tx_change_data(r,f,offset,source,bytes,truncate,false,false) : rc;
 }
 
@@ -1185,7 +1185,7 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if(!r || !update || update->structure_bytes<sizeof(*update) ||
        !update->mask || (update->mask&~IFS_FS_METADATA_ALL))return IFS_FS_INVALID;
     File f;
-    int rc=resolve_followed_entry(r,path,&f);
+    int rc=resolve_followed_target(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
     uint64_t mutable_attributes=BTRFS_INODE_MUTABLE_ATTRIBUTES;
@@ -1599,7 +1599,7 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
        !(n>8 && !memcmp(key,"trusted.",8)) && !(n>9 && !memcmp(key,"security.",9)))
         return IFS_FS_UNSUPPORTED;
     File f;
-    int rc=resolve_followed_entry(r,path,&f);
+    int rc=resolve_followed_target(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
@@ -2014,10 +2014,11 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
      * file trees. Permit those trees for planning and execution as well;
      * tx_open still validates every child and the allocation backrefs. */
     if(policy || r->files.level>1 || r->files.owner!=5)return IFS_FS_UNSUPPORTED;
-    File target;
-    int rc=resolve_followed_entry(r,path,&target);
-    if(rc!=IFS_FS_OK)return rc;
     bool whole=!strcmp(path,"/");
+    File target;
+    int rc=whole?resolve_followed_target(r,path,&target):
+                 resolve_open_target(r,path,false,&target);
+    if(rc!=IFS_FS_OK)return rc;
     if(!whole && (target.tree.owner!=5 || (target.inode.mode&0170000u)!=0100000u))
         return IFS_FS_UNSUPPORTED;
     /* Preflight metadata space and root ownership even for an empty volume.
