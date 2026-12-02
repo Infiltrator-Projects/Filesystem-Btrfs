@@ -1600,7 +1600,10 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     Inode parent;
     int rc=inode(r,r->files,r->root_inode,&parent);
     if(rc!=IFS_FS_OK)return rc;
-    if(parent.flags || (parent.mode&0170000u)!=0040000u)return IFS_FS_ACCESS;
+    if((parent.mode&0170000u)!=0040000u)return IFS_FS_ACCESS;
+    if(parent.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE))return IFS_FS_ACCESS;
+    if(parent.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     DirectorySearch search={.match=label,.length=(uint32_t)n};
     rc=range(r,r->files,r->root_inode,DIR_INDEX,dir_item,&search);
     if(rc!=IFS_FS_OK || search.found)return rc==IFS_FS_OK?IFS_FS_EXISTS:rc;
@@ -1730,6 +1733,13 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     uint64_t parent=le64(link),seq=le64(link+8);
     uint32_t n=size-18;
     char name[256];memcpy(name,link+18,n);name[n]=0;
+    uint8_t *parent_item=tx_find(tx.leaf[TX_FILE],(Key){parent,INODE_ITEM,0},&size);
+    if(!parent_item || size!=160){rc=IFS_FS_CORRUPT;goto done;}
+    uint64_t parent_flags=le64(parent_item+64);
+    if(parent_flags&BTRFS_INODE_WRITE_PROTECTED){rc=IFS_FS_ACCESS;goto done;}
+    if(parent_flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS) {
+        rc=IFS_FS_UNSUPPORTED;goto done;
+    }
     for(unsigned i=0;i<le32(roots+96);++i) {
         Key k=disk_key(roots+101+25*i);
         if(k.id==id && ((k.type==ROOT_BACKREF && k.offset!=5) || k.type==156 ||
@@ -1960,8 +1970,14 @@ int btrfs_reader_verify_plan(BtrfsReader *r,const BtrfsPlan *plan)
 int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
 {
     if(!r || flags || id<256 || id>UINT64_MAX-255)return IFS_FS_INVALID;
+    Inode parent;
+    int rc=inode(r,r->files,r->root_inode,&parent);
+    if(rc!=IFS_FS_OK)return rc;
+    if(parent.flags&BTRFS_INODE_WRITE_PROTECTED)return IFS_FS_ACCESS;
+    if(parent.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     BtrfsTransaction tx={.compact_only=true};
-    int rc=tx_open(&tx,r,0,true);
+    rc=tx_open(&tx,r,0,true);
     uint8_t *restored=NULL;
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *roots=tx.leaf[TX_ROOT],*live=tx.leaf[TX_FILE];
