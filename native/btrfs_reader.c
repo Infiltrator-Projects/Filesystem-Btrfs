@@ -573,7 +573,10 @@ static int entry(const File *f, const char *name, size_t n, IfsFsEntryV2 *out)
     out->name[n] = 0;
     out->name_bytes = (uint32_t)n;
     out->size_bytes = f->inode.size;
-    out->attributes = 0;
+    /* The Common V2 entry field carries the same native attribute word as
+     * metadata.get.  Current Btrfs inode flags are all defined in 32 bits. */
+    if(f->inode.flags>UINT32_MAX)return IFS_FS_UNSUPPORTED;
+    out->attributes = (uint32_t)f->inode.flags;
     out->type = type;
     return IFS_FS_OK;
 }
