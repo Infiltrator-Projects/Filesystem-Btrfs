@@ -272,12 +272,12 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     for(unsigned i=0;i<tx->trees;++i) {
         if(!tx->old[i].logical)continue;
         if(tx->old[i].level && (i!=TX_FILE || tx->old[i].level!=1 ||
-           tx->snapshot || tx->compact_only))return IFS_FS_UNSUPPORTED;
+           tx->compact_only))return IFS_FS_UNSUPPORTED;
         uint32_t n;
         rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
         if(rc!=IFS_FS_OK)return rc;
     }
-    if(!tx->snapshot && !tx->compact_only) {
+    if(!tx->compact_only) {
         rc=tx_collect_files(tx);
         if(rc!=IFS_FS_OK)return rc;
     }
@@ -1998,8 +1998,18 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     DirectorySearch search={.match=label,.length=(uint32_t)n};
     rc=range(r,r->files,r->root_inode,DIR_INDEX,dir_item,&search);
     if(rc!=IFS_FS_OK || search.found)return rc==IFS_FS_OK?IFS_FS_EXISTS:rc;
+    uint32_t reserve=r->node;
+    if(r->files.level) {
+        if(r->files.level!=1)return IFS_FS_UNSUPPORTED;
+        uint8_t *index=NULL;uint32_t children;
+        rc=load_node(r,r->files,NULL,NULL,&index,&children);
+        release(r,index);
+        if(rc!=IFS_FS_OK)return rc;
+        if(!children || children>=UINT32_MAX/r->node)return IFS_FS_CORRUPT;
+        reserve=(children+1u)*r->node;
+    }
     BtrfsTransaction tx={.snapshot=true};
-    rc=tx_open(&tx,r,r->node,true);
+    rc=tx_open(&tx,r,reserve,true);
     if(rc!=IFS_FS_OK)goto done;
     uint8_t uuid[16];
     rc=ifs_fs_host_random_bytes_v2(&r->host,uuid,sizeof(uuid));
@@ -2026,16 +2036,8 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
             sequence=k.offset+1;
         }
     }
-    uint64_t at=tx.data_fresh;
-    tx.data=allocate(r,r->node);
-    if(!tx.data){rc=IFS_FS_NO_MEMORY;goto done;}
-    memcpy(tx.data,file,r->node);
-    infiltratr_store_le64(tx.data+48,at);infiltratr_store_le64(tx.data+80,tx.generation);
-    infiltratr_store_le64(tx.data+88,id);btrfs_block_digest(r->checksum_type,tx.data,r->node);
-    rc=tx_add_metadata_item(&tx,at,0,id,tx.data);
-    if(rc!=IFS_FS_OK)goto done;
-    uint32_t size;
-    rc=tx_group_delta(&tx,tx.chunk,r->node,true);
+    uint64_t at=tx.data_fresh;uint8_t snapshot_level;uint32_t snapshot_blocks,size;
+    rc=tx_pack_snapshot(&tx,id,&snapshot_level,&snapshot_blocks);
     if(rc!=IFS_FS_OK)goto done;
     item=tx_find_root(roots,r->files.owner,NULL,&size);
     if(!item || size!=439){rc=IFS_FS_UNSUPPORTED;goto done;}
@@ -2047,7 +2049,9 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     infiltratr_store_le64(item+200,tx.generation);
     uint8_t root_item[439];memcpy(root_item,item,sizeof(root_item));
     infiltratr_store_le64(root_item+160,tx.generation);infiltratr_store_le64(root_item+239,tx.generation);
-    infiltratr_store_le64(root_item+176,at);infiltratr_store_le64(root_item+208,1);
+    infiltratr_store_le64(root_item+176,at);
+    infiltratr_store_le64(root_item+192,(uint64_t)snapshot_blocks*r->node);
+    infiltratr_store_le64(root_item+208,1);root_item[238]=snapshot_level;
     memcpy(root_item+247,uuid,16);memcpy(root_item+263,parent_uuid,16);
     /* The local snapshot has a distinct identity and no receive stream. */
     memset(root_item+279,0,16);memset(root_item+311,0,16);memset(root_item+351,0,24);
@@ -2090,6 +2094,22 @@ static int tx_erase(BtrfsTransaction *tx,unsigned tree,Key key)
     btrfs_leaf_remove(leaf,btrfs_slot_index(leaf,key.id,key.type,key.offset));
     return IFS_FS_OK;
 }
+static int tx_drop_snapshot_leaf(BtrfsTransaction *tx,const uint8_t *leaf,
+                                 uint32_t count,uint64_t owner)
+{
+    for(uint32_t i=0;i<count;++i) {
+        const uint8_t *slot=leaf+101+25*i;Key k=disk_key(slot);
+        if(k.type!=EXTENT_DATA)continue;
+        const uint8_t *extent=leaf+101+le32(slot+17);uint32_t size=le32(slot+21);
+        if(size<21)return IFS_FS_CORRUPT;
+        if(!extent[20])continue;
+        if(size!=53)return IFS_FS_UNSUPPORTED;
+        if(!le64(extent+21) && !le64(extent+29) && extent[20]==1)continue;
+        int rc=tx_drop_file_allocation(tx,owner,k.id,k.offset,extent);
+        if(rc!=IFS_FS_OK)return rc;
+    }
+    return IFS_FS_OK;
+}
 int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
 {
     if(!r || id<256 || id>UINT64_MAX-255)return IFS_FS_INVALID;
@@ -2102,9 +2122,10 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     uint8_t *item=tx_find_root(roots,id,&rootkey,&size),zero[16]={0};
     if(!item){rc=IFS_FS_NOT_FOUND;goto done;}
     if(!item || size!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
-       item[238] || le64(item+160)!=le64(item+239) ||
+       item[238]>1 || le64(item+160)!=le64(item+239) ||
        !memcmp(item+263,zero,16) || memcmp(item+279,zero,16)){rc=IFS_FS_UNSUPPORTED;goto done;}
-    Tree tree={le64(item+176),le64(item+160),id,0};
+    uint64_t snapshot_bytes=le64(item+192);
+    Tree tree={le64(item+176),le64(item+160),id,item[238]};
     const Mapping *snapshot_group=tx_mapping(r,tree.logical,r->node,2u);
     if(!snapshot_group){rc=IFS_FS_UNSUPPORTED;goto done;}
     Key uuid_key={le64(item+247),251,le64(item+255)};
@@ -2134,17 +2155,29 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     rc=load_node(r,tree,NULL,NULL,&snapshot,&count);
     if(rc!=IFS_FS_OK)goto done;
     if(le64(snapshot+88)!=id){rc=IFS_FS_UNSUPPORTED;goto done;}
-    for(uint32_t i=0;i<count;++i) {
-        uint8_t *slot=snapshot+101+25*i;Key k=disk_key(slot);
-        if(k.type!=EXTENT_DATA)continue;
-        uint8_t *extent=snapshot+101+le32(slot+17);
-        if(le32(slot+21)<21){rc=IFS_FS_CORRUPT;goto done;}
-        if(!extent[20])continue;
-        if(le32(slot+21)!=53){rc=IFS_FS_UNSUPPORTED;goto done;}
-        if(!le64(extent+21) && !le64(extent+29) && extent[20]==1)continue;
-        rc=tx_drop_file_allocation(&tx,id,k.id,k.offset,extent);
-        if(rc!=IFS_FS_OK)goto done;
+    uint32_t snapshot_blocks=1;
+    if(!tree.level)rc=tx_drop_snapshot_leaf(&tx,snapshot,count,id);
+    else {
+        if(!count){rc=IFS_FS_CORRUPT;goto done;}
+        snapshot_blocks=count+1u;
+        for(uint32_t i=0;rc==IFS_FS_OK && i<count;++i) {
+            uint8_t *slot=snapshot+101+33*i,*child=NULL;Key first=disk_key(slot),limit;
+            Tree branch={le64(slot+17),le64(slot+25),id,0};uint32_t records;
+            const Mapping *group=tx_mapping(r,branch.logical,r->node,2u);
+            if(!group){rc=IFS_FS_UNSUPPORTED;break;}
+            if(i+1<count)limit=disk_key(slot+33);
+            rc=load_node(r,branch,&first,i+1<count?&limit:NULL,&child,&records);
+            if(rc==IFS_FS_OK && le64(child+88)!=id)rc=IFS_FS_CORRUPT;
+            if(rc==IFS_FS_OK)rc=tx_drop_snapshot_leaf(&tx,child,records,id);
+            Key meta;
+            if(rc==IFS_FS_OK)rc=tx_metadata_item(&tx,branch,&first,id,NULL,&meta);
+            if(rc==IFS_FS_OK)rc=tx_erase(&tx,TX_EXTENT,meta);
+            if(rc==IFS_FS_OK)rc=tx_group_delta(&tx,group,r->node,false);
+            release(r,child);
+        }
     }
+    if(rc!=IFS_FS_OK)goto done;
+    if(snapshot_bytes!=(uint64_t)snapshot_blocks*r->node){rc=IFS_FS_CORRUPT;goto done;}
     Key meta,first;const Key *first_ptr=NULL;
     if(count){first=disk_key(snapshot+101);first_ptr=&first;}
     rc=tx_metadata_item(&tx,tree,first_ptr,id,NULL,&meta);

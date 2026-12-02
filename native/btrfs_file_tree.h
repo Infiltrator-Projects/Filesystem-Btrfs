@@ -54,6 +54,75 @@ static int tx_child_refs(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
+/* Serialize the transaction's flattened live records as a private snapshot
+ * tree. Snapshot metadata is copied, never shared: only file data extents keep
+ * native cross-root references. The root block is first in the contiguous
+ * payload, followed by level-zero children when an index is required. */
+static int tx_pack_snapshot(BtrfsTransaction *tx,uint64_t owner,uint8_t *level,
+                            uint32_t *blocks_out)
+{
+    BtrfsReader *r=tx->r;uint8_t *flat=tx->leaf[TX_FILE];
+    uint32_t count=le32(flat+96),pages=1,used=101;
+    for(uint32_t i=0;i<count;++i) {
+        uint32_t bytes=le32(flat+101+25*i+21);
+        if(bytes>r->node-126)return IFS_FS_NO_SPACE;
+        if(bytes+25>r->node-used){++pages;used=101;}
+        used+=bytes+25;
+    }
+    if(pages>(r->node-101)/33)return IFS_FS_NO_SPACE;
+    uint32_t blocks=pages+(pages>1?1u:0u);
+    if(blocks>UINT32_MAX/r->node)return IFS_FS_NO_SPACE;
+    uint32_t total=blocks*r->node;
+    uint8_t *tree=allocate(r,total);
+    if(!tree)return IFS_FS_NO_MEMORY;
+    memset(tree,0,total);
+    uint8_t *leaves=tree+(pages>1?r->node:0u);
+    uint64_t children_at=tx->data_fresh+(pages>1?r->node:0u);
+    for(uint32_t i=0;i<pages;++i) {
+        uint8_t *leaf=leaves+(size_t)i*r->node;
+        memcpy(leaf,flat,96);infiltratr_store_le32(leaf+96,0);leaf[100]=0;
+        infiltratr_store_le64(leaf+48,children_at+(uint64_t)i*r->node);
+        infiltratr_store_le64(leaf+80,tx->generation);
+        infiltratr_store_le64(leaf+88,owner);
+    }
+    uint32_t page=0;used=101;
+    for(uint32_t i=0;i<count;++i) {
+        uint8_t *slot=flat+101+25*i,*dest;Key k=disk_key(slot);
+        uint32_t bytes=le32(slot+21);
+        if(bytes+25>r->node-used){++page;used=101;}
+        int rc=btrfs_leaf_insert(leaves+(size_t)page*r->node,r->node,
+            k.id,k.type,k.offset,bytes,&dest);
+        if(rc!=IFS_FS_OK){release(r,tree);return rc;}
+        memcpy(dest,flat+101+le32(slot+17),bytes);used+=bytes+25;
+    }
+    uint8_t *root=leaves;
+    if(pages>1) {
+        root=tree;memcpy(root,flat,96);infiltratr_store_le32(root+96,pages);root[100]=1;
+        infiltratr_store_le64(root+48,tx->data_fresh);
+        infiltratr_store_le64(root+80,tx->generation);infiltratr_store_le64(root+88,owner);
+        for(uint32_t i=0;i<pages;++i) {
+            uint8_t *leaf=leaves+(size_t)i*r->node,*slot=root+101+33*i;
+            memcpy(slot,leaf+101,17);infiltratr_store_le64(slot+17,le64(leaf+48));
+            infiltratr_store_le64(slot+25,tx->generation);
+        }
+    }
+    int rc=IFS_FS_OK;
+    for(uint32_t i=0;i<pages && rc==IFS_FS_OK;++i) {
+        uint8_t *leaf=leaves+(size_t)i*r->node;
+        btrfs_block_digest(r->checksum_type,leaf,r->node);
+        rc=tx_add_metadata_item(tx,le64(leaf+48),0,owner,leaf);
+        if(rc==IFS_FS_OK)rc=tx_group_delta(tx,tx->chunk,r->node,true);
+    }
+    if(rc==IFS_FS_OK && pages>1) {
+        btrfs_block_digest(r->checksum_type,root,r->node);
+        rc=tx_add_metadata_item(tx,tx->data_fresh,1,owner,root);
+        if(rc==IFS_FS_OK)rc=tx_group_delta(tx,tx->chunk,r->node,true);
+    }
+    if(rc!=IFS_FS_OK){release(r,tree);return rc;}
+    tx->data=tree;tx->data_bytes=total;*level=(uint8_t)(pages>1);*blocks_out=blocks;
+    return IFS_FS_OK;
+}
+
 static int tx_pack_files(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
