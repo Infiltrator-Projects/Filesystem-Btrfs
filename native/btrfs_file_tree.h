@@ -37,7 +37,8 @@ static int tx_child_refs(BtrfsTransaction *tx)
         uint32_t size;
         uint8_t *ref=tx_find(extents,key,&size);
         if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=le64(slot+25) ||
-           le64(ref+16)!=2 || ref[24]!=176 || le64(ref+25)!=5)return IFS_FS_UNSUPPORTED;
+           le64(ref+16)!=2 || ref[24]!=176 ||
+           le64(ref+25)!=tx->old[TX_FILE].owner)return IFS_FS_UNSUPPORTED;
         btrfs_leaf_remove(extents,btrfs_slot_index(extents,key.id,key.type,key.offset));
     }
     for(unsigned i=0;i<tx->child_count;++i) {
@@ -46,7 +47,8 @@ static int tx_child_refs(BtrfsTransaction *tx)
         int rc=tx_insert(tx,TX_EXTENT,(Key){at,169,0},33,&ref);
         if(rc!=IFS_FS_OK)return rc;
         infiltratr_store_le64(ref,1);infiltratr_store_le64(ref+8,tx->generation);
-        infiltratr_store_le64(ref+16,2);ref[24]=176;infiltratr_store_le64(ref+25,5);
+        infiltratr_store_le64(ref+16,2);ref[24]=176;
+        infiltratr_store_le64(ref+25,tx->old[TX_FILE].owner);
     }
     uint32_t size;
     uint8_t *group=tx_find(extents,(Key){tx->chunk->logical,192,tx->chunk->length},&size);

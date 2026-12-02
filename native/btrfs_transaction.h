@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Copy-on-write transactions for private leaf roots in a mixed block group.
+ * Copy-on-write transactions for private leaf roots in single-device
+ * SINGLE/DUP metadata groups, with file payloads placed in the applicable
+ * data or mixed group.
  * All edits are made to heap copies. Allocate replacement blocks from the
  * committed allocation trees, flush their contents, then publish the roots.
  */
@@ -108,6 +110,30 @@ static int tx_collect_files(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
+static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes,
+                        uint64_t *logical)
+{
+    uint32_t size;
+    uint8_t *info=tx_find(tx->leaf[TX_FREE],
+        (Key){chunk->logical,198,chunk->length},&size);
+    if(!info || size!=8 || le32(info+4))return IFS_FS_UNSUPPORTED;
+    uint64_t cursor=chunk->physical[0],end=cursor+chunk->length;
+    while(cursor<end) {
+        IfsFsAllocationRangeV2 spans[16];uint32_t count;
+        int rc=btrfs_reader_allocation(tx->r,cursor,spans,16,&count);
+        if(rc!=IFS_FS_OK)return rc;
+        if(!count)return IFS_FS_CORRUPT;
+        for(unsigned i=0;i<count;++i) {
+            cursor=spans[i].physical_offset+spans[i].length;
+            if(spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=bytes) {
+                *logical=chunk->logical+(spans[i].physical_offset-chunk->physical[0]);
+                return IFS_FS_OK;
+            }
+        }
+    }
+    return IFS_FS_NO_SPACE;
+}
+
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
@@ -165,9 +191,11 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         if(k.id!=2 && k.id!=4 && k.id!=5 && k.id!=7 && k.id!=9 && k.id!=10 &&
            k.id!=UINT64_MAX-8 && !filesystem_tree_owner(k.id))return IFS_FS_UNSUPPORTED;
     }
+    int placement=IFS_FS_UNSUPPORTED;
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
-        if((m->flags!=5 && m->flags!=(5u|32u)) ||
+        uint64_t type=m->flags&~UINT64_C(32);
+        if((type!=4u && type!=5u) ||
            m->stripes!=(unsigned)((m->flags&32u)?2u:1u) ||
            m->logical<65536 || m->physical[0]<(UINT64_C(1)<<20))continue;
         bool contains=true;
@@ -186,33 +214,42 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
             for(unsigned j=0;j<2;++j)
                 if(m->physical[stripe]<mirrors[j]+65536 &&
                    mirrors[j]<m->physical[stripe]+m->length)contains=false;
-        if(contains) { tx->chunk=m; break; }
+        if(!contains)continue;
+        uint64_t metadata=tx->trees*(uint64_t)r->node;
+        bool colocate=data_bytes && (tx->snapshot || type==5u);
+        if(colocate && data_bytes>UINT64_MAX-metadata)return IFS_FS_NO_SPACE;
+        placement=tx_find_free(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh);
+        if(placement==IFS_FS_OK) {
+            tx->chunk=m;
+            if(colocate) {
+                tx->data_chunk=m;tx->data_fresh=tx->fresh+metadata;
+            }
+            break;
+        }
+        if(placement!=IFS_FS_NO_SPACE)return placement;
     }
-    if(!tx->chunk)return IFS_FS_UNSUPPORTED;
+    if(!tx->chunk)return placement;
     uint32_t bytes;
     uint8_t *item=tx_find_root(roots,r->files.owner,NULL,&bytes);
     if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
     if(le64(item+208)&1)return IFS_FS_ACCESS;
-    uint8_t *info=tx_find(tx->leaf[TX_FREE],(Key){tx->chunk->logical,198,tx->chunk->length},&bytes);
-    if(!info || bytes!=8 || le32(info+4))return IFS_FS_UNSUPPORTED;
-    uint64_t cursor=tx->chunk->physical[0],end=cursor+tx->chunk->length;
-    while(cursor<end) {
-        IfsFsAllocationRangeV2 spans[16];
-        uint32_t count;
-        rc=btrfs_reader_allocation(r,cursor,spans,16,&count);
-        if(rc!=IFS_FS_OK)return rc;
-        if(!count)return IFS_FS_CORRUPT;
-        for(unsigned i=0;i<count;++i) {
-            cursor=spans[i].physical_offset+spans[i].length;
-            if(!tx->fresh && spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=tx->trees*(uint64_t)r->node+data_bytes) {
-                tx->fresh=tx->chunk->logical+(spans[i].physical_offset-tx->chunk->physical[0]);
-            }
-        }
-    }
-    if(!tx->fresh)return IFS_FS_NO_SPACE;
-    tx->data_chunk=tx->chunk;
-    tx->data_fresh=tx->fresh+tx->trees*(uint64_t)r->node;
     tx->data_kind=tx->snapshot?2u:1u;
+    if(!data_bytes) {
+        tx->data_chunk=tx->chunk;
+        tx->data_fresh=tx->fresh+tx->trees*(uint64_t)r->node;
+    } else if(!tx->data_chunk) {
+        placement=IFS_FS_UNSUPPORTED;
+        for(size_t i=0;i<r->mappings;++i) {
+            const Mapping *m=&r->map[i];uint64_t type=m->flags&~UINT64_C(32);
+            if((type!=1u && type!=5u) ||
+               m->stripes!=(unsigned)((m->flags&32u)?2u:1u) ||
+               m->logical<65536 || m->physical[0]<(UINT64_C(1)<<20))continue;
+            placement=tx_find_free(tx,m,data_bytes,&tx->data_fresh);
+            if(placement==IFS_FS_OK){tx->data_chunk=m;break;}
+            if(placement!=IFS_FS_NO_SPACE)return placement;
+        }
+        if(!tx->data_chunk)return placement;
+    }
     return IFS_FS_OK;
 }
 
@@ -320,6 +357,8 @@ static int tx_publish(BtrfsTransaction *tx)
     int rc=tx_pack_files(tx);
     if(rc==IFS_FS_OK)rc=tx_move_roots(tx);
     if(rc==IFS_FS_OK)rc=tx_group_free_runs(tx,tx->chunk);
+    if(rc==IFS_FS_OK && tx->data_bytes && tx->data_chunk!=tx->chunk)
+        rc=tx_group_free_runs(tx,tx->data_chunk);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
     if(tx->child_count) {
         rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,2,tx->children);
