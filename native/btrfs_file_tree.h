@@ -34,12 +34,16 @@ static int tx_child_refs(BtrfsTransaction *tx)
     for(unsigned i=0;i<tx->old_count;++i) {
         uint8_t *slot=tx->old_index+101+33*i;
         Key key={le64(slot+17),169,0};
+        const Mapping *old_group=tx_mapping(tx->r,key.id,tx->r->node,2u);
+        if(!old_group)return IFS_FS_UNSUPPORTED;
         uint32_t size;
         uint8_t *ref=tx_find(extents,key,&size);
         if(!ref || size!=33 || le64(ref)!=1 || le64(ref+8)!=le64(slot+25) ||
            le64(ref+16)!=2 || ref[24]!=176 ||
            le64(ref+25)!=tx->old[TX_FILE].owner)return IFS_FS_UNSUPPORTED;
         btrfs_leaf_remove(extents,btrfs_slot_index(extents,key.id,key.type,key.offset));
+        int rc=tx_group_delta(tx,old_group,tx->r->node,false);
+        if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned i=0;i<tx->child_count;++i) {
         uint64_t at=tx->children_at+i*(uint64_t)tx->r->node;
@@ -49,17 +53,9 @@ static int tx_child_refs(BtrfsTransaction *tx)
         infiltratr_store_le64(ref,1);infiltratr_store_le64(ref+8,tx->generation);
         infiltratr_store_le64(ref+16,2);ref[24]=176;
         infiltratr_store_le64(ref+25,tx->old[TX_FILE].owner);
+        rc=tx_group_delta(tx,tx->chunk,tx->r->node,true);
+        if(rc!=IFS_FS_OK)return rc;
     }
-    uint32_t size;
-    uint8_t *group=tx_find(tx_group_items(tx),
-        (Key){tx->chunk->logical,192,tx->chunk->length},&size);
-    uint64_t old=tx->old_count*(uint64_t)tx->r->node,fresh=tx->child_count*(uint64_t)tx->r->node;
-    if(!group || size!=24 || le64(group)<old || tx->used<old)return IFS_FS_CORRUPT;
-    uint64_t used=le64(group)-old;
-    if(used>tx->chunk->length || fresh>tx->chunk->length-used ||
-       fresh>tx->r->total-(tx->used-old))return IFS_FS_NO_SPACE;
-    infiltratr_store_le64(group,used+fresh);
-    tx->used=tx->used-old+fresh;
     return IFS_FS_OK;
 }
 
