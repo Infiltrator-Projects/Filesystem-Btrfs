@@ -14,6 +14,33 @@
 #define le32 infiltratr_load_le32
 #define le64 infiltratr_load_le64
 
+/* Native inode flags stored in btrfs_inode_item::flags.  Common V2 exposes
+ * the on-disk value through metadata.attributes; only the flags which Linux
+ * permits FS_IOC_SETFLAGS to change without rewriting file data are mutable
+ * through the generic metadata setter. */
+#define BTRFS_INODE_NODATASUM  (UINT32_C(1) << 0)
+#define BTRFS_INODE_NODATACOW  (UINT32_C(1) << 1)
+#define BTRFS_INODE_READONLY   (UINT32_C(1) << 2)
+#define BTRFS_INODE_NOCOMPRESS (UINT32_C(1) << 3)
+#define BTRFS_INODE_PREALLOC   (UINT32_C(1) << 4)
+#define BTRFS_INODE_SYNC       (UINT32_C(1) << 5)
+#define BTRFS_INODE_IMMUTABLE  (UINT32_C(1) << 6)
+#define BTRFS_INODE_APPEND     (UINT32_C(1) << 7)
+#define BTRFS_INODE_NODUMP     (UINT32_C(1) << 8)
+#define BTRFS_INODE_NOATIME    (UINT32_C(1) << 9)
+#define BTRFS_INODE_DIRSYNC    (UINT32_C(1) << 10)
+#define BTRFS_INODE_COMPRESS   (UINT32_C(1) << 11)
+#define BTRFS_INODE_ROOT_INIT  (UINT32_C(1) << 31)
+#define BTRFS_INODE_FLAG_MASK \
+    (BTRFS_INODE_NODATASUM | BTRFS_INODE_NODATACOW | BTRFS_INODE_READONLY | \
+     BTRFS_INODE_NOCOMPRESS | BTRFS_INODE_PREALLOC | BTRFS_INODE_SYNC | \
+     BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND | BTRFS_INODE_NODUMP | \
+     BTRFS_INODE_NOATIME | BTRFS_INODE_DIRSYNC | BTRFS_INODE_COMPRESS | \
+     BTRFS_INODE_ROOT_INIT)
+#define BTRFS_INODE_MUTABLE_ATTRIBUTES \
+    (BTRFS_INODE_SYNC | BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND | \
+     BTRFS_INODE_NODUMP | BTRFS_INODE_NOATIME | BTRFS_INODE_DIRSYNC)
+
 enum {
     TREE_HEADER = 101,
     LEAF_SLOT = 25,
@@ -878,10 +905,13 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
     *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
         .mask=IFS_FS_METADATA_CREATED|IFS_FS_METADATA_MODIFIED|
               IFS_FS_METADATA_ACCESSED|IFS_FS_METADATA_CHANGED|
-              IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP,
+              IFS_FS_METADATA_MODE|IFS_FS_METADATA_OWNER|IFS_FS_METADATA_GROUP|
+              IFS_FS_METADATA_ATTRIBUTES,
         .created_ns=f.inode.otime,.modified_ns=f.inode.mtime,
         .accessed_ns=f.inode.atime,.changed_ns=f.inode.ctime,
-        .mode=f.inode.mode,.owner=f.inode.uid,.group=f.inode.gid};
+        .mode=f.inode.mode,.owner=f.inode.uid,.group=f.inode.gid,
+        .attributes=(uint32_t)f.inode.flags};
+    if(f.inode.flags>UINT32_MAX)out->mask&=~IFS_FS_METADATA_ATTRIBUTES;
     if (f.subvolume_stub)
         out->mask = IFS_FS_METADATA_MODE | IFS_FS_METADATA_OWNER |
                     IFS_FS_METADATA_GROUP | IFS_FS_METADATA_ACCESSED;

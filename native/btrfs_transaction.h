@@ -1050,12 +1050,22 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
 {
     if(!r || !update || update->structure_bytes<sizeof(*update) ||
        !update->mask || (update->mask&~IFS_FS_METADATA_ALL))return IFS_FS_INVALID;
-    if(update->mask&IFS_FS_METADATA_ATTRIBUTES)return IFS_FS_UNSUPPORTED;
     File f;const char *name;size_t length;
     int rc=resolve(r,path,&f,&name,&length);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
-    if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    if(update->mask&IFS_FS_METADATA_ATTRIBUTES) {
+        uint32_t current=(uint32_t)f.inode.flags;
+        if(update->attributes&~BTRFS_INODE_FLAG_MASK)return IFS_FS_INVALID;
+        /* COW, checksum, compression, preallocation and internal root flags
+         * describe the existing layout.  They require their dedicated native
+         * operations and cannot safely be toggled as generic metadata. */
+        if((update->attributes^current)&~BTRFS_INODE_MUTABLE_ATTRIBUTES)
+            return IFS_FS_UNSUPPORTED;
+    }
+    if((update->mask&~IFS_FS_METADATA_ATTRIBUTES) &&
+       (f.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE|BTRFS_INODE_APPEND)))
+        return IFS_FS_ACCESS;
     if(update->mask&IFS_FS_METADATA_MODE) {
         uint32_t type=update->mode&0170000u;
         if((update->mode&~0177777u) || (type && type!=(f.inode.mode&0170000u)))
@@ -1080,6 +1090,11 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
         infiltratr_store_le32(item+52,(f.inode.mode&0170000u)|(update->mode&07777u));
     if(update->mask&IFS_FS_METADATA_OWNER)infiltratr_store_le32(item+44,update->owner);
     if(update->mask&IFS_FS_METADATA_GROUP)infiltratr_store_le32(item+48,update->group);
+    if(update->mask&IFS_FS_METADATA_ATTRIBUTES) {
+        uint64_t flags=le64(item+64)&~(uint64_t)BTRFS_INODE_MUTABLE_ATTRIBUTES;
+        flags|=update->attributes&BTRFS_INODE_MUTABLE_ATTRIBUTES;
+        infiltratr_store_le64(item+64,flags);
+    }
     infiltratr_store_le64(item+8,tx.generation);infiltratr_store_le64(item+72,le64(item+72)+1);
     rc=tx_publish(&tx);
 done:
