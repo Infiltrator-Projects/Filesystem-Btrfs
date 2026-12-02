@@ -1768,7 +1768,7 @@ struct BtrfsPlan {
     bool executed;
     Relocation files[];
 };
-static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs)
+static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs,bool *preallocated)
 {
     FileMap m={.size=file.inode.size};
     int rc=range(r,file.tree,file.id,EXTENT_DATA,map_extent,&m);
@@ -1779,6 +1779,7 @@ static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs)
     }
     finish_map_run(&m);
     *runs=m.index;
+    *preallocated=m.preallocated;
     return IFS_FS_OK;
 }
 static int tx_file_digest(BtrfsReader *r,File f,uint8_t digest[32])
@@ -1870,9 +1871,14 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
             if(extent.id==k.id && extent.type==EXTENT_DATA && !extent.offset &&
                le32(entry+21)>=21 && !leaf[101+le32(entry+17)+20])continue;
         }
-        uint64_t runs;
-        rc=tx_map_count(r,f,&runs);
+        uint64_t runs;bool preallocated;
+        rc=tx_map_count(r,f,&runs,&preallocated);
         if(rc!=IFS_FS_OK)break;
+        /* Moving an unwritten reservation as ordinary zero data would change
+         * its native PREALLOC state and checksum semantics. Keep it visible
+         * to MAP, but leave it out of relocation plans until a transaction
+         * can recreate the reservation itself. */
+        if(preallocated)continue;
         if(runs<2)continue;
         rc=tx_change_data(r,f,0,NULL,0,false,true,true);
         if(rc!=IFS_FS_OK)break;
@@ -1916,12 +1922,13 @@ int btrfs_reader_verify_plan(BtrfsReader *r,const BtrfsPlan *plan)
     for(size_t i=0;i<plan->count;++i) {
         const Relocation *move=&plan->files[i];
         File f={.id=move->id,.tree=r->files};
-        uint64_t runs;uint8_t digest[32];
+        uint64_t runs;bool preallocated;uint8_t digest[32];
         int rc=inode(r,f.tree,f.id,&f.inode);
         if(rc!=IFS_FS_OK)return rc;
         if(f.inode.size!=move->size)return IFS_FS_CORRUPT;
-        rc=tx_map_count(r,f,&runs);
-        if(rc!=IFS_FS_OK || runs!=1)return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
+        rc=tx_map_count(r,f,&runs,&preallocated);
+        if(rc!=IFS_FS_OK || runs!=1 || preallocated)
+            return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
         rc=tx_file_digest(r,f,digest);
         if(rc!=IFS_FS_OK || memcmp(digest,move->digest,sizeof(digest)))
             return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;

@@ -1324,13 +1324,14 @@ int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
 }
 
 /* A Common V2 extent is a physical single-device byte range, never a
- * Btrfs logical bytenr. Inline, compressed, hole and mirrored data cannot
- * be represented by this contract; fail rather than fabricate an address. */
+ * Btrfs logical bytenr. Inline data and holes have no physical extent;
+ * compressed and mirrored data cannot be represented by this contract. */
 typedef struct {
     uint64_t size,logical,index,first;
     uint32_t count,capacity;
     IfsFsExtentV2 *out;
     IfsFsExtentV2 run;
+    bool preallocated;
 } FileMap;
 static void finish_map_run(FileMap *m)
 {
@@ -1358,8 +1359,7 @@ static int map_extent(BtrfsReader *r,Key k,const uint8_t *p,uint32_t size,void *
         finish_map_run(m);m->logical=ram;
         return IFS_FS_OK;
     }
-    if(p[20]==2u)return IFS_FS_UNSUPPORTED; /* preserve unwritten reservations */
-    if(p[20]!=1u || size!=53u)return IFS_FS_CORRUPT;
+    if((p[20]!=1u && p[20]!=2u) || size!=53u)return IFS_FS_CORRUPT;
     const uint64_t ram=le64(p+8),disk=le64(p+21),disk_len=le64(p+29),
                    delta=le64(p+37),len=le64(p+45);
     if(!len || len%r->sector || len>m->size-m->logical)return IFS_FS_CORRUPT;
@@ -1372,6 +1372,7 @@ static int map_extent(BtrfsReader *r,Key k,const uint8_t *p,uint32_t size,void *
        ram!=disk_len || delta>disk_len || len>disk_len-delta ||
        disk_len>UINT64_MAX-disk)
         return IFS_FS_CORRUPT;
+    if(p[20]==2u)m->preallocated=true;
     const uint64_t at=disk+delta;
     const uint64_t length=len<m->size-m->logical?len:m->size-m->logical;
     for(size_t i=0u;i<r->mappings;++i) {
