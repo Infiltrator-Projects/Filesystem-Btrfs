@@ -1376,12 +1376,23 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
     rc=follow(r,&f,&from.entry);
     if(rc!=IFS_FS_OK)return rc;
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
+    File replaced={0};bool replacing=false;
     if(to.entry.found) {
         if(to.entry.location.type==INODE_ITEM && to.entry.location.id==f.id)return IFS_FS_OK;
-        return IFS_FS_EXISTS;
+        if(to.entry.location.type!=INODE_ITEM)return IFS_FS_UNSUPPORTED;
+        replaced=to.parent;
+        rc=follow(r,&replaced,&to.entry);
+        if(rc!=IFS_FS_OK)return rc;
+        if(replaced.inode.flags&BTRFS_INODE_WRITE_PROTECTED)return IFS_FS_ACCESS;
+        bool source_dir=(f.inode.mode&0170000u)==0040000u;
+        bool target_dir=(replaced.inode.mode&0170000u)==0040000u;
+        if(source_dir!=target_dir)return IFS_FS_INVALID;
+        if(target_dir && replaced.inode.size)return IFS_FS_ACCESS;
+        replacing=true;
     }
     if(from.parent.inode.flags&BTRFS_INODE_WRITE_PROTECTED ||
-       to.parent.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE))
+       to.parent.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE) ||
+       (replacing && (to.parent.inode.flags&BTRFS_INODE_APPEND)))
         return IFS_FS_ACCESS;
     BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,false);
@@ -1391,8 +1402,8 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
         rc=tx_check_ancestry(leaf,f.id,to.parent.id);
         if(rc!=IFS_FS_OK)goto done;
     }
-    uint64_t seq=from.entry.sequence;
-    if(from.parent.id!=to.parent.id) {
+    uint64_t seq=replacing?to.entry.sequence:from.entry.sequence;
+    if(!replacing && from.parent.id!=to.parent.id) {
         seq=2;
         uint32_t end=btrfs_slot_index(leaf,to.parent.id,DIR_INDEX+1,0);
         if(end) {
@@ -1409,6 +1420,19 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
         rc=tx_unlink_record(&tx,oldkeys[i],from.name,from.length,f.id,from.entry.sequence,false);
         if(rc!=IFS_FS_OK)goto done;
     }
+    if(replacing) {
+        Key replaced_keys[]={
+            {to.parent.id,DIR_ITEM,btrfs_name_hash((const uint8_t *)to.name,to.length)},
+            {to.parent.id,DIR_INDEX,to.entry.sequence},
+            {replaced.id,12,to.parent.id}};
+        for(unsigned i=0;i<3;++i) {
+            rc=tx_unlink_record(&tx,replaced_keys[i],to.name,to.length,replaced.id,
+                                to.entry.sequence,false);
+            if(rc!=IFS_FS_OK)goto done;
+        }
+        rc=tx_drop_link_target(&tx,replaced);
+        if(rc!=IFS_FS_OK)goto done;
+    }
     rc=tx_append_record(&tx,(Key){f.id,12,to.parent.id},10+(uint32_t)to.length,&p);
     if(rc!=IFS_FS_OK)goto done;
     infiltratr_store_le64(p,seq);infiltratr_store_le16(p+8,(uint16_t)to.length);
@@ -1423,7 +1447,11 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
         infiltratr_store_le64(p+17,tx.generation);infiltratr_store_le16(p+27,(uint16_t)to.length);
         p[29]=from.entry.type;memcpy(p+30,to.name,to.length);
     }
-    if(from.parent.id==to.parent.id)
+    if(replacing && from.parent.id==to.parent.id)
+        rc=tx_parent_delta(&tx,from.parent.id,-2*(int)from.length);
+    else if(replacing)
+        rc=tx_parent_delta(&tx,from.parent.id,-2*(int)from.length);
+    else if(from.parent.id==to.parent.id)
         rc=tx_parent_delta(&tx,from.parent.id,2*((int)to.length-(int)from.length));
     else {
         rc=tx_parent_delta(&tx,from.parent.id,-2*(int)from.length);
