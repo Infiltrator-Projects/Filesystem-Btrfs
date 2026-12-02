@@ -41,13 +41,16 @@ static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
 static uint8_t *tx_find_root(uint8_t *leaf,uint64_t id,Key *key,uint32_t *size)
 {
     uint32_t index=btrfs_slot_index(leaf,id,ROOT_ITEM,0);
-    if(index==le32(leaf+96))return NULL;
-    uint8_t *slot=leaf+101+25*index;
-    Key found=disk_key(slot);
-    if(found.id!=id || found.type!=ROOT_ITEM)return NULL;
-    *size=le32(slot+21);
+    uint32_t count=le32(leaf+96);uint8_t *match=NULL;Key found={0};
+    while(index<count) {
+        uint8_t *slot=leaf+101+25*index;Key candidate=disk_key(slot);
+        if(candidate.id!=id || candidate.type!=ROOT_ITEM)break;
+        match=slot;found=candidate;++index;
+    }
+    if(!match)return NULL;
+    *size=le32(match+21);
     if(key)*key=found;
-    return leaf+101+le32(slot+17);
+    return leaf+101+le32(match+17);
 }
 static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
 {
@@ -1880,12 +1883,9 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     uint8_t *snapshot=NULL;
     if(rc!=IFS_FS_OK)goto done;
     uint8_t *roots=tx.leaf[TX_ROOT];
-    unsigned idx=btrfs_slot_index(roots,id,ROOT_ITEM,0);
-    if(idx==le32(roots+96)){rc=IFS_FS_NOT_FOUND;goto done;}
-    Key rootkey=disk_key(roots+101+25*idx);
-    if(rootkey.id!=id || rootkey.type!=ROOT_ITEM){rc=IFS_FS_NOT_FOUND;goto done;}
-    uint32_t size;
-    uint8_t *item=tx_find(roots,rootkey,&size),zero[16]={0};
+    Key rootkey;uint32_t size;
+    uint8_t *item=tx_find_root(roots,id,&rootkey,&size),zero[16]={0};
+    if(!item){rc=IFS_FS_NOT_FOUND;goto done;}
     if(!item || size!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
        item[238] || le64(item+160)!=le64(item+239) ||
        !memcmp(item+263,zero,16) || memcmp(item+279,zero,16)){rc=IFS_FS_UNSUPPORTED;goto done;}
@@ -2158,10 +2158,9 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     rc=lookup_root(r,id,&snap);
     if(rc!=IFS_FS_OK)goto done;
     if(snap.tree.level || snap.directory!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
-    uint32_t index=btrfs_slot_index(roots,id,ROOT_ITEM,0),size;
-    if(index==le32(roots+96)){rc=IFS_FS_NOT_FOUND;goto done;}
-    Key rootkey=disk_key(roots+101+25*index);
-    uint8_t *item=tx_find(roots,rootkey,&size);
+    uint32_t index,size;Key rootkey;
+    uint8_t *item=tx_find_root(roots,id,&rootkey,&size);
+    if(!item){rc=IFS_FS_NOT_FOUND;goto done;}
     uint8_t *source=tx_find_root(roots,r->files.owner,NULL,&index);
     if(rootkey.id!=id || rootkey.type!=ROOT_ITEM || !item || !source || size!=439 ||
        index!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
