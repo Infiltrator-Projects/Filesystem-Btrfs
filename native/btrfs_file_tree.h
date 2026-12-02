@@ -51,7 +51,8 @@ static int tx_child_refs(BtrfsTransaction *tx)
         infiltratr_store_le64(ref+25,tx->old[TX_FILE].owner);
     }
     uint32_t size;
-    uint8_t *group=tx_find(extents,(Key){tx->chunk->logical,192,tx->chunk->length},&size);
+    uint8_t *group=tx_find(tx_group_items(tx),
+        (Key){tx->chunk->logical,192,tx->chunk->length},&size);
     uint64_t old=tx->old_count*(uint64_t)tx->r->node,fresh=tx->child_count*(uint64_t)tx->r->node;
     if(!group || size!=24 || le64(group)<old || tx->used<old)return IFS_FS_CORRUPT;
     uint64_t used=le64(group)-old;

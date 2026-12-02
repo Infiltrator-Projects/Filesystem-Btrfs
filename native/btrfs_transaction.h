@@ -11,7 +11,7 @@
 #define BTRFS_NO_COMPRESS (UINT64_C(1)<<3)
 #define BTRFS_COMPRESS (UINT64_C(1)<<11)
 #define BTRFS_COMPRESSION_FLAGS (BTRFS_NO_COMPRESS|BTRFS_COMPRESS)
-enum { TX_ROOT, TX_EXTENT, TX_FILE, TX_FREE, TX_CSUM, TX_UUID, TX_COUNT };
+enum { TX_ROOT,TX_EXTENT,TX_FILE,TX_FREE,TX_CSUM,TX_UUID,TX_BLOCK,TX_COUNT };
 typedef struct {
     BtrfsReader *r;
     Tree old[TX_COUNT];
@@ -21,6 +21,8 @@ typedef struct {
     unsigned trees;
     uint32_t data_bytes;
     uint8_t *data;
+    const Mapping **groups;
+    size_t group_count,group_capacity;
     bool snapshot, planning, compact_only;
     uint32_t file_capacity, old_count, child_count;
     uint8_t *old_index, *children;
@@ -54,6 +56,10 @@ static uint8_t *tx_find_root(uint8_t *leaf,uint64_t id,Key *key,uint32_t *size)
     if(key)*key=found;
     return leaf+101+le32(match+17);
 }
+static uint8_t *tx_group_items(BtrfsTransaction *tx)
+{
+    return tx->old[TX_BLOCK].logical?tx->leaf[TX_BLOCK]:tx->leaf[TX_EXTENT];
+}
 static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
 {
     uint32_t capacity=tree==TX_FILE?tx->file_capacity:tx->r->node;
@@ -67,6 +73,31 @@ static void tx_close(BtrfsTransaction *tx)
     release(tx->r,tx->data);
     release(tx->r,tx->chunk_leaf);
     release(tx->r,tx->old_index);release(tx->r,tx->children);
+    release(tx->r,tx->groups);
+}
+static const Mapping *tx_mapping(BtrfsReader *r,uint64_t logical,uint64_t bytes,uint64_t kind)
+{
+    for(size_t i=0;i<r->mappings;++i) {
+        const Mapping *m=&r->map[i];
+        if(logical>=m->logical && logical-m->logical<m->length &&
+           bytes<=m->length-(logical-m->logical) && (m->flags&kind))return m;
+    }
+    return NULL;
+}
+static int tx_touch_group(BtrfsTransaction *tx,const Mapping *group)
+{
+    for(size_t i=0;i<tx->group_count;++i)if(tx->groups[i]==group)return IFS_FS_OK;
+    if(tx->group_count==tx->group_capacity) {
+        size_t capacity=tx->group_capacity?tx->group_capacity*2u:4u;
+        if(capacity<tx->group_capacity || capacity>SIZE_MAX/sizeof(*tx->groups))
+            return IFS_FS_NO_MEMORY;
+        const Mapping **next=allocate(tx->r,capacity*sizeof(*next));
+        if(!next)return IFS_FS_NO_MEMORY;
+        if(tx->group_count)memcpy(next,tx->groups,tx->group_count*sizeof(*next));
+        release(tx->r,tx->groups);tx->groups=next;tx->group_capacity=capacity;
+    }
+    tx->groups[tx->group_count++]=group;
+    return IFS_FS_OK;
 }
 /* Keep the transaction's editable file records in key order. The disk
  * serializer below repartitions them into real nodes before publication. */
@@ -138,13 +169,15 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
 {
     tx->r=r;
     tx->file_capacity=r->node;
-    tx->trees=tx->snapshot?TX_COUNT:change_csum?TX_UUID:TX_CSUM;
+    bool block_groups=r->block_groups.logical!=0;
+    tx->trees=block_groups?TX_COUNT:tx->snapshot?TX_BLOCK:
+        change_csum?TX_UUID:TX_CSUM;
     tx->used=r->used;
     tx->data_bytes=data_bytes;
     if(!tx->planning && ((r->host.capabilities & IFS_FS_HOST_READ_ONLY) ||
        !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
        !(r->host.capabilities & IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
-    if((!tx->planning && !r->host.realtime_ns) || !r->free_space.logical || r->block_groups.logical ||
+    if((!tx->planning && !r->host.realtime_ns) || !r->free_space.logical ||
        !filesystem_tree_owner(r->files.owner) || r->generation==UINT64_MAX)return IFS_FS_UNSUPPORTED;
     tx->now=r->host.realtime_ns?r->host.realtime_ns(r->host.context):0;
     tx->generation=r->generation+1;
@@ -165,12 +198,13 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     if(rc!=IFS_FS_OK)return rc;
     tx->old[TX_ROOT]=r->roots; tx->old[TX_EXTENT]=extent.tree;
     tx->old[TX_FILE]=r->files; tx->old[TX_FREE]=r->free_space; tx->old[TX_CSUM]=r->checksums;
-    if(tx->snapshot) {
+    if(tx->snapshot || block_groups) {
         Root uuid;
         rc=lookup_root(r,9,&uuid);
         if(rc!=IFS_FS_OK)return rc;
         tx->old[TX_UUID]=uuid.tree;
     }
+    if(block_groups)tx->old[TX_BLOCK]=r->block_groups;
     for(unsigned i=0;i<tx->trees;++i) {
         if(tx->old[i].level && (i!=TX_FILE || tx->old[i].level!=1 ||
            tx->snapshot || tx->compact_only))return IFS_FS_UNSUPPORTED;
@@ -188,7 +222,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         if(k.type!=ROOT_ITEM)continue;
         /* Quotas, relocation in progress and shared subvolumes require
          * extra transaction participants. Decline before reserving space. */
-        if(k.id!=2 && k.id!=4 && k.id!=5 && k.id!=7 && k.id!=9 && k.id!=10 &&
+        if(k.id!=2 && k.id!=4 && k.id!=5 && k.id!=7 && k.id!=9 && k.id!=10 && k.id!=11 &&
            k.id!=UINT64_MAX-8 && !filesystem_tree_owner(k.id))return IFS_FS_UNSUPPORTED;
     }
     int placement=IFS_FS_UNSUPPORTED;
@@ -229,6 +263,8 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         if(placement!=IFS_FS_NO_SPACE)return placement;
     }
     if(!tx->chunk)return placement;
+    rc=tx_touch_group(tx,tx->chunk);
+    if(rc!=IFS_FS_OK)return rc;
     uint32_t bytes;
     uint8_t *item=tx_find_root(roots,r->files.owner,NULL,&bytes);
     if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
@@ -356,9 +392,8 @@ static int tx_publish(BtrfsTransaction *tx)
     BtrfsReader *r=tx->r;
     int rc=tx_pack_files(tx);
     if(rc==IFS_FS_OK)rc=tx_move_roots(tx);
-    if(rc==IFS_FS_OK)rc=tx_group_free_runs(tx,tx->chunk);
-    if(rc==IFS_FS_OK && tx->data_bytes && tx->data_chunk!=tx->chunk)
-        rc=tx_group_free_runs(tx,tx->data_chunk);
+    for(size_t i=0;rc==IFS_FS_OK && i<tx->group_count;++i)
+        rc=tx_group_free_runs(tx,tx->groups[i]);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
     if(tx->child_count) {
         rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,2,tx->children);
@@ -444,6 +479,9 @@ static int tx_publish(BtrfsTransaction *tx)
     r->used=tx->used;
     if(tx->trees>TX_CSUM)
         r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,0};
+    if(tx->old[TX_BLOCK].logical)
+        r->block_groups=(Tree){tx->fresh+TX_BLOCK*(uint64_t)r->node,
+                               tx->generation,11,0};
     r->generation=tx->generation;
     r->roots=(Tree){tx->fresh,tx->generation,1,0};
     r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,
@@ -753,7 +791,9 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
     BtrfsReader *r=tx->r;
     uint64_t at=tx->data_fresh+disk_offset;
     uint8_t *p;
-    int rc=tx_insert(tx,TX_EXTENT,(Key){at,168,bytes},53,&p);
+    int rc=tx_touch_group(tx,tx->data_chunk);
+    if(rc!=IFS_FS_OK)return rc;
+    rc=tx_insert(tx,TX_EXTENT,(Key){at,168,bytes},53,&p);
     if(rc!=IFS_FS_OK)return rc;
     infiltratr_store_le64(p,1);infiltratr_store_le64(p+8,tx->generation);
     infiltratr_store_le64(p+16,1);p[24]=178;
@@ -775,7 +815,7 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
     if(codec==2 || codec==3)infiltratr_store_le64(tx->super+188,
         le64(tx->super+188)|(codec==2?UINT64_C(8):UINT64_C(16)));
     uint32_t size;
-    p=tx_find(tx->leaf[TX_EXTENT],(Key){tx->data_chunk->logical,192,
+    p=tx_find(tx_group_items(tx),(Key){tx->data_chunk->logical,192,
               tx->data_chunk->length},&size);
     if(!p || size!=24 || bytes>tx->data_chunk->length-le64(p) ||
        bytes>r->total-tx->used)return IFS_FS_CORRUPT;
@@ -871,8 +911,10 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t 
         return IFS_FS_CORRUPT;
     if(extent[16]>3 || extent[17] || le16(extent+18) ||
        (extent[20]!=1 && extent[20]!=2))return IFS_FS_UNSUPPORTED;
-    if(at<tx->chunk->logical || at-tx->chunk->logical>=tx->chunk->length ||
-       bytes>tx->chunk->length-(at-tx->chunk->logical))return IFS_FS_UNSUPPORTED;
+    const Mapping *data_group=tx_mapping(r,at,bytes,1u);
+    if(!data_group)return IFS_FS_UNSUPPORTED;
+    int touched=tx_touch_group(tx,data_group);
+    if(touched!=IFS_FS_OK)return touched;
     uint32_t size;
     Key key={at,168,bytes};
     uint8_t *allocs=tx->leaf[TX_EXTENT];
@@ -911,7 +953,8 @@ static int tx_drop_file_allocation(BtrfsTransaction *tx,uint64_t owner,uint64_t 
     int rc=tx_drop_checksums(tx,at,bytes);
     if(rc!=IFS_FS_OK)return rc;
     btrfs_leaf_remove(allocs,btrfs_slot_index(allocs,key.id,key.type,key.offset));
-    uint8_t *group=tx_find(allocs,(Key){tx->chunk->logical,192,tx->chunk->length},&size);
+    uint8_t *group=tx_find(tx_group_items(tx),
+        (Key){data_group->logical,192,data_group->length},&size);
     if(!group || size!=24 || bytes>le64(group) || bytes>tx->used)return IFS_FS_CORRUPT;
     infiltratr_store_le64(group,le64(group)-bytes);tx->used-=bytes;
     return IFS_FS_OK;
@@ -1876,7 +1919,7 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     infiltratr_store_le64(item,1);infiltratr_store_le64(item+8,tx.generation);
     infiltratr_store_le64(item+16,2);item[24]=176;infiltratr_store_le64(item+25,id);
     uint32_t size;
-    item=tx_find(tx.leaf[TX_EXTENT],(Key){tx.chunk->logical,192,tx.chunk->length},&size);
+    item=tx_find(tx_group_items(&tx),(Key){tx.chunk->logical,192,tx.chunk->length},&size);
     if(!item || size!=24 || r->node>tx.chunk->length-le64(item) ||
        r->node>r->total-tx.used){rc=IFS_FS_CORRUPT;goto done;}
     infiltratr_store_le64(item,le64(item)+r->node);tx.used+=r->node;
@@ -2005,7 +2048,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
     if(rc==IFS_FS_OK)rc=tx_erase(&tx,TX_ROOT,forward);
     if(rc==IFS_FS_OK)rc=tx_erase(&tx,TX_ROOT,rootkey);
     if(rc!=IFS_FS_OK)goto done;
-    item=tx_find(tx.leaf[TX_EXTENT],(Key){tx.chunk->logical,192,tx.chunk->length},&size);
+    item=tx_find(tx_group_items(&tx),(Key){tx.chunk->logical,192,tx.chunk->length},&size);
     if(!item || size!=24 || r->node>le64(item) || r->node>tx.used){rc=IFS_FS_CORRUPT;goto done;}
     infiltratr_store_le64(item,le64(item)-r->node);tx.used-=r->node;
     rc=tx_publish(&tx);
@@ -2350,7 +2393,7 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
         if(next<end)cursor=next+r->node;
     }
     if(!tx.chunk_address){rc=IFS_FS_NO_SPACE;goto done;}
-    uint8_t *group=tx_find(extent,(Key){start,192,system->length},&size);
+    uint8_t *group=tx_find(tx_group_items(&tx),(Key){start,192,system->length},&size);
     if(!group || size!=24 || le64(group)!=owned || le64(group+8)!=256 ||
        le64(group+16)!=2){rc=IFS_FS_CORRUPT;goto done;}
     Key old={tree.logical,169,0};
