@@ -2425,7 +2425,8 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     uint64_t start=system->logical,end=start+system->length,cursor=start,owned=0;
     uint8_t *extent=tx.leaf[TX_EXTENT];
     uint8_t *info=tx_find(tx.leaf[TX_FREE],(Key){start,198,system->length},&size);
-    if(!info || size!=8 || le32(info+4)){rc=IFS_FS_UNSUPPORTED;goto done;}
+    if(!info || size!=8){rc=IFS_FS_CORRUPT;goto done;}
+    if(le32(info+4)&~1u){rc=IFS_FS_UNSUPPORTED;goto done;}
     /* Validate every free gap against the free-space tree before moving the
      * chunk root. The system chunk has no file allocations or mirror stripes. */
     for(unsigned i=0;i<=le32(extent+96);++i) {
