@@ -320,10 +320,11 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     if(block_groups)tx->old[TX_BLOCK]=r->block_groups;
     for(unsigned i=0;i<tx->trees;++i) {
         if(!tx->old[i].logical)continue;
-        if(tx->old[i].level && ((i!=TX_FILE && i!=TX_CSUM && i!=TX_UUID) ||
+        if(tx->old[i].level && ((i!=TX_ROOT && i!=TX_FILE &&
+           i!=TX_CSUM && i!=TX_UUID) ||
            tx->old[i].level!=1 || tx->compact_only))return IFS_FS_UNSUPPORTED;
         uint32_t n;
-        if((i==TX_CSUM || i==TX_UUID) && tx->old[i].level==1) {
+        if((i==TX_ROOT || i==TX_CSUM || i==TX_UUID) && tx->old[i].level==1) {
             rc=load_node(r,tx->old[i],NULL,NULL,&tx->branch_index[i],
                          &tx->branch_old_count[i]);
             if(rc==IFS_FS_OK && !tx->branch_old_count[i])rc=IFS_FS_CORRUPT;
@@ -409,10 +410,11 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     return IFS_FS_OK;
 }
 
-static int tx_move_roots(BtrfsTransaction *tx)
+static int tx_move_roots(BtrfsTransaction *tx,unsigned begin,unsigned end)
 {
     BtrfsReader *r=tx->r;
-    for(unsigned i=0;i<tx->trees;++i) {
+    if(end>tx->trees)end=tx->trees;
+    for(unsigned i=begin;i<end;++i) {
         if(!tx->old[i].logical)continue;
         uint64_t at=tx->fresh+i*(uint64_t)r->node;
         Tree old=tx->old[i];
@@ -673,7 +675,11 @@ static int tx_publish(BtrfsTransaction *tx)
     int rc=tx_pack_indexed_tree(tx,TX_CSUM);
     if(rc==IFS_FS_OK)rc=tx_pack_indexed_tree(tx,TX_UUID);
     if(rc==IFS_FS_OK)rc=tx_pack_files(tx);
-    if(rc==IFS_FS_OK)rc=tx_move_roots(tx);
+    if(rc==IFS_FS_OK && tx->branch_index[TX_ROOT]) {
+        rc=tx_move_roots(tx,1,tx->trees);
+        if(rc==IFS_FS_OK)rc=tx_pack_indexed_tree(tx,TX_ROOT);
+        if(rc==IFS_FS_OK)rc=tx_move_roots(tx,0,1);
+    } else if(rc==IFS_FS_OK)rc=tx_move_roots(tx,0,tx->trees);
     for(size_t i=0;rc==IFS_FS_OK && i<tx->group_count;++i)
         rc=tx_group_free_runs(tx,tx->groups[i]);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
@@ -714,6 +720,7 @@ static int tx_publish(BtrfsTransaction *tx)
     uint8_t *super=tx->super;
     infiltratr_store_le64(super+72,tx->generation);
     infiltratr_store_le64(super+80,tx->fresh);
+    super[198]=tx->leaf[TX_ROOT][100];
     infiltratr_store_le64(super+120,tx->used);
     uint64_t volume_bytes=tx->resize_bytes?tx->resize_bytes:r->total;
     if(tx->resize_bytes) {
@@ -734,7 +741,10 @@ static int tx_publish(BtrfsTransaction *tx)
     for(unsigned i=0;i<6;++i) {
         uint64_t address,generation;
         unsigned level=0;
-        if(i==0) { address=tx->fresh; generation=tx->generation; }
+        if(i==0) {
+            address=tx->fresh;generation=tx->generation;
+            level=tx->leaf[TX_ROOT][100];
+        }
         else if(i==1) { address=le64(super+88);generation=le64(super+164);level=super[199]; }
         else {
             uint32_t size;
@@ -781,7 +791,7 @@ static int tx_publish(BtrfsTransaction *tx)
         r->block_groups=(Tree){tx->fresh+TX_BLOCK*(uint64_t)r->node,
                                tx->generation,11,0};
     r->generation=tx->generation;
-    r->roots=(Tree){tx->fresh,tx->generation,1,0};
+    r->roots=(Tree){tx->fresh,tx->generation,1,tx->leaf[TX_ROOT][100]};
     r->files=(Tree){tx->fresh+TX_FILE*(uint64_t)r->node,tx->generation,
                     tx->old[TX_FILE].owner,tx->leaf[TX_FILE][100]};
     r->free_space=(Tree){tx->fresh+TX_FREE*(uint64_t)r->node,tx->generation,10,0};
