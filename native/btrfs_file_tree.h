@@ -31,17 +31,16 @@ static int tx_child_space(BtrfsTransaction *tx,uint64_t bytes)
 
 static int tx_child_refs(BtrfsTransaction *tx)
 {
-    uint8_t *extents=tx->leaf[TX_EXTENT];
     for(unsigned i=0;i<tx->old_count;++i) {
         uint8_t *slot=tx->old_index+101+33*i;
         Tree child={le64(slot+17),le64(slot+25),tx->old[TX_FILE].owner,0};
-        Key key=tx_metadata_key(tx,child.logical,0),first=disk_key(slot);
-        const Mapping *old_group=tx_mapping(tx->r,key.id,tx->r->node,2u);
+        Key first=disk_key(slot);bool freed;
+        const Mapping *old_group=tx_mapping(tx->r,child.logical,tx->r->node,2u);
         if(!old_group)return IFS_FS_UNSUPPORTED;
-        int rc=tx_metadata_item(tx,child,&first,tx->old[TX_FILE].owner,NULL,&key);
+        int rc=tx_drop_metadata_item(tx,child,&first,tx->old[TX_FILE].owner,
+                                     tx->old[TX_FILE].logical,&freed);
         if(rc!=IFS_FS_OK)return rc;
-        btrfs_leaf_remove(extents,btrfs_slot_index(extents,key.id,key.type,key.offset));
-        rc=tx_group_delta(tx,old_group,tx->r->node,false);
+        rc=freed?tx_group_delta(tx,old_group,tx->r->node,false):IFS_FS_OK;
         if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned i=0;i<tx->child_count;++i) {
@@ -149,6 +148,7 @@ static int tx_pack_files(BtrfsTransaction *tx)
         uint8_t *b=blocks+(size_t)i*r->node;
         memcpy(b,flat,96);
         infiltratr_store_le64(b+80,tx->generation);
+        infiltratr_store_le64(b+88,tx->old[TX_FILE].owner);
         if(pages>1)infiltratr_store_le64(b+48,tx->children_at+(uint64_t)i*r->node);
     }
     uint32_t page=0;used=101;
@@ -168,6 +168,7 @@ static int tx_pack_files(BtrfsTransaction *tx)
         if(!parent){release(r,blocks);return IFS_FS_NO_MEMORY;}
         memset(parent,0,r->node);
         memcpy(parent,flat,96);parent[100]=1;infiltratr_store_le32(parent+96,pages);
+        infiltratr_store_le64(parent+88,tx->old[TX_FILE].owner);
         for(unsigned i=0;i<pages;++i) {
             uint8_t *b=blocks+(size_t)i*r->node,*slot=parent+101+33*i;
             memcpy(slot,b+101,17);infiltratr_store_le64(slot+17,le64(b+48));
