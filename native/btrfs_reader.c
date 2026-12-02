@@ -64,6 +64,7 @@ enum {
     EXTENT_CSUM = 128,
     ROOT_ITEM = 132,
     ROOT_BACKREF = 144,
+    DEV_ITEM = 216,
     CHUNK_ITEM = 228,
     STOP = 3
 };
@@ -86,7 +87,7 @@ typedef struct {
     unsigned stripes, sub_stripes;
 } Mapping;
 typedef struct {
-    uint64_t device, bytes;
+    uint64_t device, bytes, allocated;
     uint8_t uuid[16];
     IfsFsHostRuntimeV2 host;
     bool owned;
@@ -354,6 +355,23 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
         r->capacity = count;
     }
     r->map[r->mappings++] = m;
+    return IFS_FS_OK;
+}
+
+static int add_device(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, void *unused)
+{
+    (void)unused;
+    if (key.id != 1u || key.type != DEV_ITEM || size != 98u ||
+        key.offset != le64(p) || !key.offset || !le64(p + 8) ||
+        le64(p + 16) > le64(p + 8) || memcmp(p + 82, r->metadata_uuid, 16))
+        return IFS_FS_CORRUPT;
+    Member *member = NULL;
+    int rc = find_member(r, key.offset, p + 66, &member);
+    if (rc != IFS_FS_OK)
+        return rc;
+    if (member->bytes != le64(p + 8))
+        return IFS_FS_CORRUPT;
+    member->allocated = le64(p + 16);
     return IFS_FS_OK;
 }
 /* Mirrored profiles protect complete Btrfs tree blocks, not just raw reads.
@@ -913,44 +931,75 @@ static bool mounted_super(const BtrfsReader *r, const uint8_t *super, uint64_t a
            !memcmp(super + 283, r->metadata_uuid, 16) &&
            btrfs_digest_matches(r->checksum_type, super, super + 32, 4096 - 32);
 }
+static bool mounted_member_super(const BtrfsReader *r, const Member *member,
+                                 const uint8_t *super, uint64_t at)
+{
+    return !memcmp(super + 64, "_BHRfS_M", 8) && le64(super + 48) == at &&
+           le16(super + 196) == r->checksum_type && le64(super + 72) == r->generation &&
+           !(le64(super + 56) & ~UINT64_C(1)) &&
+           !memcmp(super + 32, r->fsid, 16) &&
+           !memcmp(metadata_identity(super), r->metadata_uuid, 16) &&
+           le64(super + 80) == r->roots.logical && le64(super + 112) == r->total &&
+           le64(super + 120) == r->used && le64(super + 136) == r->expected_members &&
+           le32(super + 144) == r->sector && le32(super + 148) == r->node &&
+           le64(super + 201) == member->device && le64(super + 209) == member->bytes &&
+           le64(super + 217) == member->allocated &&
+           !memcmp(super + 267, member->uuid, 16) &&
+           !memcmp(super + 283, r->metadata_uuid, 16) &&
+           btrfs_digest_matches(r->checksum_type, super, super + 32, 4096 - 32);
+}
+static int read_member_super(BtrfsReader *r, const Member *member, uint8_t *out)
+{
+    const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
+        UINT64_C(256)*1024u*1024u*1024u};
+    int failure=IFS_FS_CORRUPT;
+    for(unsigned i=0u;i<3u;++i) {
+        uint64_t at=mirrors[i];
+        if(at>member->bytes || 4096u>member->bytes-at)continue;
+        int rc=ifs_fs_host_read_bytes_v2(&member->host,at,out,4096u);
+        if(rc!=IFS_FS_OK){failure=rc;continue;}
+        if(mounted_member_super(r,member,out,at))return IFS_FS_OK;
+    }
+    return failure;
+}
 /* Publishing the primary last keeps it authoritative among equal-generation
  * mirrors. A label edit must preserve the generation of the unchanged root
  * tree: mount checks its block header against this exact superblock field. */
 int btrfs_reader_set_label(BtrfsReader *r,const char *label)
 {
     if(!r || !label)return IFS_FS_INVALID;
-    if(r->expected_members!=1u)return IFS_FS_UNSUPPORTED;
     uint32_t length=0u;while(length<=256u && label[length])++length;
     if(length>255u)return IFS_FS_INVALID;
-    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
-       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
-       !(r->host.capabilities&IFS_FS_HOST_DURABLE) ||
-       !r->host.write_at || !r->host.flush)return IFS_FS_ACCESS;
+    for(size_t member=0;member<r->member_count;++member) {
+        IfsFsHostRuntimeV2 *host=&r->members[member].host;
+        if((host->capabilities&IFS_FS_HOST_READ_ONLY) ||
+           !(host->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
+           !(host->capabilities&IFS_FS_HOST_DURABLE) ||
+           !host->write_at || !host->flush)return IFS_FS_ACCESS;
+    }
+    uint64_t errors=0u;int rc=btrfs_reader_check_superblocks(r,&errors);
+    if(rc!=IFS_FS_OK || errors)return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
     uint8_t *source=allocate(r,4096u),*raw=allocate(r,4096u);
     if(!source || !raw){release(r,raw);release(r,source);return IFS_FS_NO_MEMORY;}
     const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
         UINT64_C(256)*1024u*1024u*1024u};
-    int rc=IFS_FS_CORRUPT;unsigned found=0u;
-    for(unsigned i=0u;i<3u;++i) {
-        uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
-        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);
-        if(rc!=IFS_FS_OK)goto done;
-        if(mounted_super(r, raw, at)){memcpy(source,raw,4096u);found=1u;break;}
-    }
-    if(!found){rc=IFS_FS_CORRUPT;goto done;}
     /* A failed write or flush can leave different labels in otherwise
      * valid mirrors. Fence the mounted view before the first write, just
      * as for root publication, until all mirror copies are durable. */
-    r->stale=true;
-    for(unsigned reverse=3u;reverse;--reverse) {
-        uint64_t at=mirrors[reverse-1u];
-        if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
-        memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
-        memset(raw+299,0,256u);memcpy(raw+299,label,length);
-        btrfs_seal_super(r->checksum_type,raw);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,at,raw,4096u);
-        if(rc!=IFS_FS_OK)goto done;
-        if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+    rc=IFS_FS_CORRUPT;r->stale=true;
+    for(size_t reverse_member=r->member_count;reverse_member;--reverse_member) {
+        Member *member=&r->members[reverse_member-1u];
+        rc=read_member_super(r,member,source);if(rc!=IFS_FS_OK)goto done;
+        for(unsigned reverse=3u;reverse;--reverse) {
+            uint64_t at=mirrors[reverse-1u];
+            if(at>member->bytes || 4096u>member->bytes-at)continue;
+            memcpy(raw,source,4096u);infiltratr_store_le64(raw+48,at);
+            memset(raw+299,0,256u);memcpy(raw+299,label,length);
+            btrfs_seal_super(r->checksum_type,raw);
+            rc=ifs_fs_host_write_bytes_v2(&member->host,at,raw,4096u);
+            if(rc!=IFS_FS_OK)goto done;
+            if(member->host.flush(member->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+        }
     }
     memset(r->label,0,sizeof(r->label));memcpy(r->label,label,length);
     r->stale=false;
@@ -967,38 +1016,39 @@ int btrfs_reader_check_superblocks(BtrfsReader *r, uint64_t *errors)
         return IFS_FS_INVALID;
     *errors = 0;
     const uint64_t mirrors[] = {UINT64_C(65536), UINT64_C(64) << 20, UINT64_C(256) << 30};
-    uint8_t *raw = allocate(r, 4096), *source = allocate(r, 4096);
+    uint8_t *raw = allocate(r, 4096), *source = allocate(r, 4096),
+        *expected = allocate(r,4096);
     int rc = IFS_FS_NO_MEMORY;
-    if (!raw || !source)
+    if (!raw || !source || !expected)
         goto done;
-    bool found = false;
-    for (unsigned i = 0; i < 3; ++i) {
-        uint64_t at = mirrors[i];
-        if (at > r->device_bytes || 4096 > r->device_bytes - at)
-            continue;
-        if (r->host.cancelled && r->host.cancelled(r->host.context)) {
-            rc = IFS_FS_BUSY;
-            goto done;
-        }
-        rc = ifs_fs_host_read_bytes_v2(&r->host, at, raw, 4096);
-        if (rc != IFS_FS_OK)
-            goto done;
-        if (!found) {
-            if (!mounted_super(r, raw, at)) {
-                ++*errors;
+    rc=read_member_super(r,&r->members[0],source);
+    if(rc!=IFS_FS_OK)goto done;
+    for (size_t member_index=0;member_index<r->member_count;++member_index) {
+        const Member *member=&r->members[member_index];
+        rc=read_member_super(r,member,expected);
+        if(rc!=IFS_FS_OK)goto done;
+        uint8_t device_item[98];memcpy(device_item,expected+201,98);
+        for (unsigned i = 0; i < 3; ++i) {
+            uint64_t at = mirrors[i];
+            if (at > member->bytes || 4096 > member->bytes - at)
                 continue;
+            if (r->host.cancelled && r->host.cancelled(r->host.context)) {
+                rc = IFS_FS_BUSY;
+                goto done;
             }
-            memcpy(source, raw, 4096);
-            found = true;
-        } else {
-            infiltratr_store_le64(source + 48, at);
-            btrfs_seal_super(r->checksum_type, source);
-            if (memcmp(raw, source, 4096))
+            rc = ifs_fs_host_read_bytes_v2(&member->host, at, raw, 4096);
+            if (rc != IFS_FS_OK)
+                goto done;
+            memcpy(expected,source,4096);memcpy(expected+201,device_item,98);
+            infiltratr_store_le64(expected + 48, at);
+            btrfs_seal_super(r->checksum_type, expected);
+            if (memcmp(raw, expected, 4096))
                 ++*errors;
         }
     }
     rc = IFS_FS_OK;
 done:
+    release(r, expected);
     release(r, raw);
     release(r, source);
     return rc;
@@ -1170,34 +1220,38 @@ int btrfs_reader_repair(BtrfsReader *r,uint64_t *repairs)
 {
     if(!r || !repairs)return IFS_FS_INVALID;
     *repairs=0u;
-    if(r->expected_members!=1u)return IFS_FS_UNSUPPORTED;
-    if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
-       !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
-       !(r->host.capabilities&IFS_FS_HOST_DURABLE) ||
-       !r->host.write_at || !r->host.flush)return IFS_FS_ACCESS;
+    for(size_t member=0;member<r->member_count;++member) {
+        IfsFsHostRuntimeV2 *host=&r->members[member].host;
+        if((host->capabilities&IFS_FS_HOST_READ_ONLY) ||
+           !(host->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
+           !(host->capabilities&IFS_FS_HOST_DURABLE) ||
+           !host->write_at || !host->flush)return IFS_FS_ACCESS;
+    }
     uint8_t *source=allocate(r,4096u),*raw=allocate(r,4096u),*expected=allocate(r,4096u);
     if(!source || !raw || !expected){release(r,expected);release(r,raw);release(r,source);
         return IFS_FS_NO_MEMORY;}
     const uint64_t mirrors[]={UINT64_C(65536),UINT64_C(64)*1024u*1024u,
         UINT64_C(256)*1024u*1024u*1024u};
-    int rc=IFS_FS_CORRUPT;unsigned found=0u;
-    for(unsigned i=0u;i<3u;++i) {
-        uint64_t at=mirrors[i];if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
-        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
-        if(mounted_super(r, raw, at)){memcpy(source,raw,4096u);found=1u;break;}
-    }
-    if(!found){rc=IFS_FS_CORRUPT;goto done;}
-    for(unsigned reverse=3u;reverse;--reverse) {
-        uint64_t at=mirrors[reverse-1u];
-        if(at>r->device_bytes || 4096u>r->device_bytes-at)continue;
-        memcpy(expected,source,4096u);infiltratr_store_le64(expected+48,at);
-        btrfs_seal_super(r->checksum_type,expected);
-        rc=ifs_fs_host_read_bytes_v2(&r->host,at,raw,4096u);if(rc!=IFS_FS_OK)goto done;
-        if(!memcmp(raw,expected,4096u))continue;
-        rc=ifs_fs_host_write_bytes_v2(&r->host,at,expected,4096u);
-        if(rc!=IFS_FS_OK)goto done;
-        if(r->host.flush(r->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
-        ++*repairs;
+    int rc=read_member_super(r,&r->members[0],source);
+    if(rc!=IFS_FS_OK)goto done;
+    for(size_t reverse_member=r->member_count;reverse_member;--reverse_member) {
+        Member *member=&r->members[reverse_member-1u];
+        rc=read_member_super(r,member,raw);if(rc!=IFS_FS_OK)goto done;
+        uint8_t device_item[98];memcpy(device_item,raw+201,98);
+        for(unsigned reverse=3u;reverse;--reverse) {
+            uint64_t at=mirrors[reverse-1u];
+            if(at>member->bytes || 4096u>member->bytes-at)continue;
+            memcpy(expected,source,4096u);memcpy(expected+201,device_item,98);
+            infiltratr_store_le64(expected+48,at);
+            btrfs_seal_super(r->checksum_type,expected);
+            rc=ifs_fs_host_read_bytes_v2(&member->host,at,raw,4096u);
+            if(rc!=IFS_FS_OK)goto done;
+            if(!memcmp(raw,expected,4096u))continue;
+            rc=ifs_fs_host_write_bytes_v2(&member->host,at,expected,4096u);
+            if(rc!=IFS_FS_OK)goto done;
+            if(member->host.flush(member->host.context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
+            ++*repairs;
+        }
     }
     rc=IFS_FS_OK;
 done:
@@ -1903,7 +1957,7 @@ static void reservation_window(uint64_t first, uint64_t begin, uint64_t end,
 }
 
 typedef struct {
-    uint64_t bytes, previous_end, stripes;
+    uint64_t device, bytes, previous_end, stripes;
 } DeviceExtents;
 
 static int account_device_extent(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size,
@@ -1918,7 +1972,7 @@ static int account_device_extent(BtrfsReader *r, Key key, const uint8_t *p, uint
         if (logical != m->logical || length != mapping_stripe_span(m))
             continue;
         for (unsigned j=0; j<m->stripes; ++j) {
-            if (m->stripe[j].device == r->device && key.offset == m->stripe[j].physical) {
+            if (m->stripe[j].device == d->device && key.offset == m->stripe[j].physical) {
                 d->bytes += length;
                 d->previous_end = key.offset + length;
                 ++d->stripes;
@@ -1935,16 +1989,19 @@ static int verify_device_allocations(BtrfsReader *r)
     int rc = lookup_root(r, 4, &devices);
     if (rc != IFS_FS_OK)
         return rc;
-    DeviceExtents d = {0};
-    rc = range(r, devices.tree, r->device, 204, account_device_extent, &d);
-    if (rc != IFS_FS_OK)
-        return rc;
-    uint64_t stripes = 0;
-    for (size_t i=0; i<r->mappings; ++i)
-        for (unsigned j=0; j<r->map[i].stripes; ++j)
-            stripes += r->map[i].stripe[j].device == r->device;
-    return d.stripes == stripes && d.bytes == r->device_allocated ?
-           IFS_FS_OK : IFS_FS_CORRUPT;
+    for (size_t member = 0; member < r->member_count; ++member) {
+        DeviceExtents d = {.device = r->members[member].device};
+        rc = range(r, devices.tree, d.device, 204, account_device_extent, &d);
+        if (rc != IFS_FS_OK)
+            return rc;
+        uint64_t stripes = 0;
+        for (size_t i=0; i<r->mappings; ++i)
+            for (unsigned j=0; j<r->map[i].stripes; ++j)
+                stripes += r->map[i].stripe[j].device == d.device;
+        if (d.stripes != stripes || d.bytes != r->members[member].allocated)
+            return IFS_FS_CORRUPT;
+    }
+    return IFS_FS_OK;
 }
 
 int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRangeV2 *out,
@@ -2214,6 +2271,7 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     memset(r->members, 0, r->member_capacity * sizeof(*r->members));
     r->members[0].device = r->device;
     r->members[0].bytes = r->device_bytes;
+    r->members[0].allocated = r->device_allocated;
     memcpy(r->members[0].uuid, r->device_uuid, 16);
     r->members[0].host = r->host;
     r->member_count = 1u;
@@ -2244,6 +2302,16 @@ int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out)
     if (rc != IFS_FS_OK)
         goto done;
     Root root;
+    rc = lookup_root(r, 4, &root);
+    if (rc != IFS_FS_OK)
+        goto done;
+    rc = range(r, root.tree, 1, DEV_ITEM, add_device, NULL);
+    if (rc != IFS_FS_OK)
+        goto done;
+    if (r->member_count != r->expected_members) {
+        rc = IFS_FS_CORRUPT;
+        goto done;
+    }
     rc = lookup_root(r, 7, &root);
     if (rc != IFS_FS_OK)
         goto done;

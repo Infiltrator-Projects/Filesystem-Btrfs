@@ -526,20 +526,20 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
-    /* Multi-member publication must update every member-specific superblock
-     * only after all logical replicas are durable. Reads already use every
-     * authenticated member; decline mutation until that commit protocol is
-     * active rather than publishing a primary-only generation. */
-    if(r->expected_members!=1u)return IFS_FS_UNSUPPORTED;
     tx->file_capacity=r->node;
     bool block_groups=r->block_groups.logical!=0;
     tx->trees=block_groups?TX_COUNT:tx->snapshot?TX_BLOCK:
         change_csum?TX_UUID:TX_CSUM;
     tx->used=r->used;
     tx->data_bytes=data_bytes;
-    if(!tx->planning && ((r->host.capabilities & IFS_FS_HOST_READ_ONLY) ||
-       !(r->host.capabilities & IFS_FS_HOST_EXCLUSIVE) ||
-       !(r->host.capabilities & IFS_FS_HOST_DURABLE)))return IFS_FS_ACCESS;
+    if(!tx->planning)
+        for(size_t member=0;member<r->member_count;++member) {
+            const IfsFsHostRuntimeV2 *host=&r->members[member].host;
+            if((host->capabilities & IFS_FS_HOST_READ_ONLY) ||
+               !(host->capabilities & IFS_FS_HOST_EXCLUSIVE) ||
+               !(host->capabilities & IFS_FS_HOST_DURABLE) ||
+               !host->write_at || !host->flush)return IFS_FS_ACCESS;
+        }
     if((!tx->planning && !r->host.realtime_ns) || !r->free_space.logical ||
        !filesystem_tree_owner(r->files.owner) || r->generation==UINT64_MAX)return IFS_FS_UNSUPPORTED;
     tx->now=r->host.realtime_ns?r->host.realtime_ns(r->host.context):0;
@@ -609,8 +609,12 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
         uint64_t type=m->flags&UINT64_C(7);
+        uint64_t profile=mapping_profile(m);
+        bool linear=profile==0u || profile==UINT64_C(0x10) ||
+            profile==UINT64_C(0x20) || profile==UINT64_C(0x200) ||
+            profile==UINT64_C(0x400);
         const Stripe *primary=mapping_member(m,r->device);
-        if((type!=4u && type!=5u) || !primary ||
+        if((type!=4u && type!=5u) || !linear || !primary ||
            m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
         bool contains=true;
         const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
@@ -653,8 +657,12 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         placement=IFS_FS_UNSUPPORTED;
         for(size_t i=0;i<r->mappings;++i) {
             const Mapping *m=&r->map[i];uint64_t type=m->flags&UINT64_C(7);
+            uint64_t profile=mapping_profile(m);
+            bool linear=profile==0u || profile==UINT64_C(0x10) ||
+                profile==UINT64_C(0x20) || profile==UINT64_C(0x200) ||
+                profile==UINT64_C(0x400);
             const Stripe *primary=mapping_member(m,r->device);
-            if((type!=1u && type!=5u) || !primary ||
+            if((type!=1u && type!=5u) || !linear || !primary ||
                m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
             placement=tx_find_free(tx,m,data_bytes,&tx->data_fresh);
             if(placement==IFS_FS_OK){tx->data_chunk=m;break;}
@@ -972,7 +980,9 @@ static int tx_publish(BtrfsTransaction *tx)
         rc=tx_write_logical(tx,le64(tx->leaf[i]+48),r->node,2,tx->leaf[i]);
         if(rc!=IFS_FS_OK)return rc;
     }
-    if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+    for(size_t member=0;member<r->member_count;++member)
+        if(r->members[member].host.flush(r->members[member].host.context))
+            return IFS_FS_IO_ERROR;
     uint8_t *super=tx->super;
     infiltratr_store_le64(super+72,tx->generation);
     infiltratr_store_le64(super+80,tx->fresh);
@@ -1018,14 +1028,31 @@ static int tx_publish(BtrfsTransaction *tx)
     /* Once publication starts an I/O error can leave the newer generation
      * on disk. Fence this mount until remount resolves which copy survived. */
     r->stale=true;
-    for(unsigned i=3;i>0;--i) {
-        uint64_t at=mirrors[i-1];
-        if(at>volume_bytes || 4096>volume_bytes-at)continue;
-        infiltratr_store_le64(super+48,at); btrfs_seal_super(r->checksum_type,super);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,at,super,4096);
-        if(rc!=IFS_FS_OK)return rc;
-        if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
+    uint8_t *member_block=allocate(r,4096);
+    if(!member_block)return IFS_FS_NO_MEMORY;
+    for(size_t reverse_member=r->member_count;reverse_member;--reverse_member) {
+        Member *member=&r->members[reverse_member-1u];
+        rc=read_member_super(r,member,member_block);
+        if(rc!=IFS_FS_OK){release(r,member_block);return rc;}
+        if(tx->resize_bytes)memcpy(member_block,super,4096);
+        else {
+            uint8_t device_item[98];memcpy(device_item,member_block+201,98);
+            memcpy(member_block,super,4096);memcpy(member_block+201,device_item,98);
+        }
+        for(unsigned i=3;i>0;--i) {
+            uint64_t at=mirrors[i-1];
+            uint64_t member_bytes=tx->resize_bytes?volume_bytes:member->bytes;
+            if(at>member_bytes || 4096>member_bytes-at)continue;
+            infiltratr_store_le64(member_block+48,at);
+            btrfs_seal_super(r->checksum_type,member_block);
+            rc=ifs_fs_host_write_bytes_v2(&member->host,at,member_block,4096);
+            if(rc!=IFS_FS_OK){release(r,member_block);return rc;}
+            if(member->host.flush(member->host.context)) {
+                release(r,member_block);return IFS_FS_IO_ERROR;
+            }
+        }
     }
+    release(r,member_block);
     if(tx->resize_bytes && volume_bytes<r->device_bytes) {
         /* The new primary is durable. Retire old mirrors which would
          * otherwise identify the released tail as part of this member. */
@@ -1038,7 +1065,10 @@ static int tx_publish(BtrfsTransaction *tx)
             if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
         }
     }
-    if(tx->resize_bytes)r->total=r->device_bytes=tx->resize_bytes;
+    if(tx->resize_bytes) {
+        r->total=r->device_bytes=tx->resize_bytes;
+        r->members[0].bytes=tx->resize_bytes;
+    }
     r->used=tx->used;
     if(tx->trees>TX_CSUM)
         r->checksums=(Tree){tx->fresh+TX_CSUM*(uint64_t)r->node,tx->generation,7,
