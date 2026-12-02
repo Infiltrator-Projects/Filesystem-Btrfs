@@ -105,6 +105,10 @@ static unsigned mapping_data_stripes(const Mapping *mapping)
         return mapping->stripes;
     if (profile == UINT64_C(0x40))
         return mapping->stripes / 2u;
+    if (profile == UINT64_C(0x80))
+        return mapping->stripes - 1u;
+    if (profile == UINT64_C(0x100))
+        return mapping->stripes - 2u;
     return 1u;
 }
 
@@ -268,6 +272,12 @@ static int add_chunk(BtrfsReader *r, Key key, const uint8_t *p, uint32_t size, v
     } else if (profile == UINT64_C(0x40)) {
         if (m.sub_stripes != 2u || m.stripes < 2u || m.stripes % 2u)
             return IFS_FS_CORRUPT;
+    } else if (profile == UINT64_C(0x80)) {
+        if (m.stripes < 2u || m.sub_stripes > 1u)
+            return IFS_FS_CORRUPT;
+    } else if (profile == UINT64_C(0x100)) {
+        if (m.stripes < 3u || m.sub_stripes > 1u)
+            return IFS_FS_CORRUPT;
     } else
         return IFS_FS_UNSUPPORTED;
     if (required && (m.stripes != required || m.sub_stripes > 1u))
@@ -393,16 +403,19 @@ static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t ki
         unsigned stripe = copy;
         uint64_t physical_delta = delta;
         uint64_t available = m->length - delta;
-        if (profile == UINT64_C(0x08) || profile == UINT64_C(0x40)) {
+        if (profile == UINT64_C(0x08) || profile == UINT64_C(0x40) ||
+            profile == UINT64_C(0x80) || profile == UINT64_C(0x100)) {
             const unsigned data = mapping_data_stripes(m);
             const unsigned copies = profile == UINT64_C(0x40) ? 2u : 1u;
             if (!data || copy >= copies)
                 return IFS_FS_NOT_FOUND;
             const uint64_t stripe_number = delta / m->stripe_length;
             const uint64_t inside = delta % m->stripe_length;
+            const uint64_t full = stripe_number / data;
             const unsigned base = (unsigned)(stripe_number % data) * copies;
-            stripe = base + copy;
-            physical_delta = (stripe_number / data) * m->stripe_length + inside;
+            stripe = (profile == UINT64_C(0x80) || profile == UINT64_C(0x100)) ?
+                (unsigned)((full + base) % m->stripes) : base + copy;
+            physical_delta = full * m->stripe_length + inside;
             available = m->stripe_length - inside;
             if (available > m->length - delta)
                 available = m->length - delta;
@@ -428,12 +441,125 @@ static const Stripe *mapping_member(const Mapping *mapping, uint64_t device)
             return &mapping->stripe[i];
     return NULL;
 }
+static const Mapping *mapping_at(const BtrfsReader *r,uint64_t logical,uint32_t bytes)
+{
+    for(size_t i=0;i<r->mappings;++i) {
+        const Mapping *mapping=&r->map[i];
+        if(logical>=mapping->logical && logical-mapping->logical<mapping->length &&
+           bytes<=mapping->length-(logical-mapping->logical))return mapping;
+    }
+    return NULL;
+}
+
+static uint8_t raid6_multiply(uint8_t left,uint8_t right)
+{
+    uint8_t result=0u;
+    while(right) {
+        if(right&1u)result^=left;
+        left=(uint8_t)((left<<1)^((left&0x80u)?0x1du:0u));
+        right>>=1;
+    }
+    return result;
+}
+static uint8_t raid6_power(uint8_t value,unsigned power)
+{
+    uint8_t result=1u;
+    while(power) {
+        if(power&1u)result=raid6_multiply(result,value);
+        value=raid6_multiply(value,value);power>>=1;
+    }
+    return result;
+}
+static uint8_t raid6_divide(uint8_t value,uint8_t divisor)
+{
+    return divisor?raid6_multiply(value,raid6_power(divisor,254u)):0u;
+}
+
+static int parity_recover(BtrfsReader *r,const Mapping *mapping,uint64_t logical,
+                          uint8_t *out,uint32_t bytes)
+{
+    const uint64_t profile=mapping_profile(mapping);
+    const unsigned parity=profile==UINT64_C(0x100)?2u:1u;
+    const unsigned data=mapping->stripes-parity;
+    const uint64_t delta=logical-mapping->logical;
+    const uint64_t stripe_number=delta/mapping->stripe_length;
+    const uint64_t full=stripe_number/data;
+    const uint64_t inside=delta%mapping->stripe_length;
+    const unsigned target=(unsigned)(stripe_number%data);
+    size_t allocation=(size_t)bytes*3u;
+    if(!data || bytes>mapping->stripe_length-inside ||
+       (bytes && allocation/3u!=bytes))
+        return IFS_FS_CORRUPT;
+    uint8_t *memory=allocate(r,allocation);
+    if(!memory)return IFS_FS_NO_MEMORY;
+    uint8_t *scratch=memory,*p=memory+bytes,*q=p+bytes;
+    bool have_p=false,have_q=false;
+    const unsigned p_index=(unsigned)((full+data)%mapping->stripes);
+    const unsigned q_index=(p_index+1u)%mapping->stripes;
+    uint64_t physical_delta=full*mapping->stripe_length+inside;
+    int rc=ifs_fs_host_read_bytes_v2(
+        &r->members[mapping->stripe[p_index].member].host,
+        mapping->stripe[p_index].physical+physical_delta,p,bytes);
+    if(rc==IFS_FS_OK)have_p=true;
+    else if(rc!=IFS_FS_IO_ERROR){release(r,memory);return rc;}
+    if(parity==2u) {
+        rc=ifs_fs_host_read_bytes_v2(
+            &r->members[mapping->stripe[q_index].member].host,
+            mapping->stripe[q_index].physical+physical_delta,q,bytes);
+        if(rc==IFS_FS_OK)have_q=true;
+        else if(rc!=IFS_FS_IO_ERROR){release(r,memory);return rc;}
+    }
+    int missing=-1;
+    for(unsigned data_index=0;data_index<data;++data_index) {
+        if(data_index==target)continue;
+        unsigned stripe=(unsigned)((full+data_index)%mapping->stripes);
+        rc=ifs_fs_host_read_bytes_v2(&r->members[mapping->stripe[stripe].member].host,
+            mapping->stripe[stripe].physical+physical_delta,scratch,bytes);
+        if(rc==IFS_FS_IO_ERROR) {
+            if(missing>=0){release(r,memory);return rc;}
+            missing=(int)data_index;continue;
+        }
+        if(rc!=IFS_FS_OK){release(r,memory);return rc;}
+        uint8_t coefficient=raid6_power(2u,data-1u-data_index);
+        for(uint32_t byte=0;byte<bytes;++byte) {
+            if(have_p)p[byte]^=scratch[byte];
+            if(have_q)q[byte]^=raid6_multiply(scratch[byte],coefficient);
+        }
+    }
+    const uint8_t target_coefficient=raid6_power(2u,data-1u-target);
+    if(missing<0 && have_p)memcpy(out,p,bytes);
+    else if(missing<0 && have_q)
+        for(uint32_t byte=0;byte<bytes;++byte)
+            out[byte]=raid6_divide(q[byte],target_coefficient);
+    else if(missing>=0 && have_p && have_q) {
+        uint8_t other_coefficient=raid6_power(2u,data-1u-(unsigned)missing);
+        uint8_t divisor=target_coefficient^other_coefficient;
+        if(!divisor){release(r,memory);return IFS_FS_CORRUPT;}
+        for(uint32_t byte=0;byte<bytes;++byte)
+            out[byte]=raid6_divide(q[byte]^raid6_multiply(p[byte],other_coefficient),
+                                   divisor);
+    } else {release(r,memory);return IFS_FS_IO_ERROR;}
+    release(r,memory);return IFS_FS_OK;
+}
 static int logical_read_copy(BtrfsReader *r, uint64_t at, void *out,
                              uint32_t size, uint64_t kind, unsigned copy)
 {
     uint8_t *destination = out;
     uint32_t remaining = size;
     while (remaining) {
+        const Mapping *mapping=mapping_at(r,at,remaining);
+        if(!mapping || !(mapping->flags&kind))return IFS_FS_CORRUPT;
+        uint64_t profile=mapping_profile(mapping);
+        if((profile==UINT64_C(0x80) || profile==UINT64_C(0x100)) && copy) {
+            if(copy>1u)return IFS_FS_NOT_FOUND;
+            uint64_t inside=(at-mapping->logical)%mapping->stripe_length;
+            uint32_t amount=remaining;
+            if(amount>mapping->stripe_length-inside)
+                amount=(uint32_t)(mapping->stripe_length-inside);
+            int rc=parity_recover(r,mapping,at,destination,amount);
+            if(rc!=IFS_FS_OK)return rc;
+            at+=amount;destination+=amount;remaining-=amount;continue;
+        }
         IfsFsHostRuntimeV2 *host;
         uint64_t physical;
         uint32_t contiguous = 0u;
@@ -1101,6 +1227,17 @@ static int scrub_copies(BtrfsReader *r, Scrub *s, uint64_t at, bool metadata,
             memcpy(s->verified, s->buffer, length);
             have_source = true;
         }
+    }
+    if(failed && s->verified && !have_source) {
+        int rc=logical_read_copy(r,at,s->verified,length,metadata?6u:1u,1u);
+        if(rc==IFS_FS_OK && metadata) {
+            uint32_t items;Tree tree={at,generation,le64(s->verified+88),(uint8_t)level};
+            rc=node_valid(r,tree,NULL,NULL,s->verified,&items);
+        } else if(rc==IFS_FS_OK && digest &&
+                  !btrfs_digest_matches(r->checksum_type,digest,s->verified,length))
+            rc=IFS_FS_CORRUPT;
+        if(rc==IFS_FS_OK)have_source=true;
+        else if(rc!=IFS_FS_NOT_FOUND)return rc;
     }
     s->errors += failed;
     if (!s->verified || !failed || !have_source)
@@ -2040,8 +2177,19 @@ int btrfs_reader_allocation(BtrfsReader *r, uint64_t first, IfsFsAllocationRange
             if (data_stripes > 1u) {
                 uint64_t stripe_number=(first-base)/m->stripe_length;
                 uint64_t physical_base=base+stripe_number*m->stripe_length;
-                unsigned data_index=mapping_profile(m)==UINT64_C(0x40) ?
-                    j/2u:j;
+                uint64_t profile=mapping_profile(m);
+                unsigned data_index;
+                if(profile==UINT64_C(0x80) || profile==UINT64_C(0x100)) {
+                    unsigned rotated=(unsigned)((j+m->stripes-
+                        stripe_number%m->stripes)%m->stripes);
+                    if(rotated>=data_stripes) {
+                        page.chunk=NULL;reserved=true;page.base=physical_base;
+                        uint64_t stripe_end=physical_base+m->stripe_length;
+                        if(stripe_end<page.limit)page.limit=stripe_end;
+                        continue;
+                    }
+                    data_index=rotated;
+                } else data_index=profile==UINT64_C(0x40)?j/2u:j;
                 page.base=physical_base;
                 page.logical=m->logical+
                     (stripe_number*data_stripes+data_index)*m->stripe_length;
