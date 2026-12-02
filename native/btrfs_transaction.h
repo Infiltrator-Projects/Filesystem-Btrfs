@@ -1197,6 +1197,8 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
            (f.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
         uint32_t cow_change=(update->attributes^current)&
             (BTRFS_INODE_NODATACOW|BTRFS_INODE_NODATASUM);
+        if(cow_change && (update->attributes&BTRFS_INODE_NODATACOW) &&
+           (current&BTRFS_COMPRESSION_FLAGS))return IFS_FS_INVALID;
         if(cow_change && (f.inode.mode&0170000u)==0100000u) {
             /* Linux exposes NOCOW as one file attribute. On an empty regular
              * file it sets or clears both native bits because checksummed
@@ -1602,9 +1604,10 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
     uint32_t mode=f.inode.mode;
     if(property && ((mode&0170000u)!=0100000u && (mode&0170000u)!=0040000u))return IFS_FS_INVALID;
-    /* NOCOW/NODATASUM files cannot acquire a compression codec, but they
-     * may explicitly disable compression or remove an inherited policy. */
-    if(property && (f.inode.flags&3u) && policy>0)return IFS_FS_UNSUPPORTED;
+    /* Linux treats every explicit compression option, including NOCOMPRESS,
+     * as mutually exclusive with NOCOW. An empty value only removes the
+     * existing native property and clears its compression-policy bits. */
+    if(property && (f.inode.flags&3u) && bytes)return IFS_FS_UNSUPPORTED;
     if(access || def) {
         if((bytes && !data) || (def && (mode&0170000u)!=0040000u) ||
            (mode&0170000u)==0120000u)
