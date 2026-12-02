@@ -167,8 +167,9 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     }
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
-        if(m->flags!=5 || m->stripes!=1 || m->logical<65536 ||
-           m->physical[0]<(UINT64_C(1)<<20))continue;
+        if((m->flags!=5 && m->flags!=(5u|32u)) ||
+           m->stripes!=(unsigned)((m->flags&32u)?2u:1u) ||
+           m->logical<65536 || m->physical[0]<(UINT64_C(1)<<20))continue;
         bool contains=true;
         for(unsigned j=0;j<tx->trees;++j) {
             uint64_t at=tx->old[j].logical;
@@ -181,9 +182,10 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
                 contains=false;
         }
         const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
-        for(unsigned j=0;j<2;++j)
-            if(m->physical[0]<mirrors[j]+65536 && mirrors[j]<m->physical[0]+m->length)
-                contains=false;
+        for(unsigned stripe=0;stripe<m->stripes;++stripe)
+            for(unsigned j=0;j<2;++j)
+                if(m->physical[stripe]<mirrors[j]+65536 &&
+                   mirrors[j]<m->physical[stripe]+m->length)contains=false;
         if(contains) { tx->chunk=m; break; }
     }
     if(!tx->chunk)return IFS_FS_UNSUPPORTED;
@@ -289,6 +291,25 @@ static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
 
 #include "btrfs_file_tree.h"
 
+/* SINGLE has one physical destination and DUP has two. A transaction is not
+ * durable until every native replica of each newly reachable logical block
+ * has been written before the superblock generation is published. */
+static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes,
+                            uint64_t kind,const void *data)
+{
+    unsigned written=0;
+    for(unsigned copy=0;copy<2;++copy) {
+        uint64_t physical;
+        int rc=physical_copy(tx->r,logical,bytes,kind,copy,&physical);
+        if(rc==IFS_FS_NOT_FOUND)break;
+        if(rc!=IFS_FS_OK)return rc;
+        rc=ifs_fs_host_write_bytes_v2(&tx->r->host,physical,data,bytes);
+        if(rc!=IFS_FS_OK)return rc;
+        ++written;
+    }
+    return written?IFS_FS_OK:IFS_FS_CORRUPT;
+}
+
 static int tx_publish(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
@@ -297,28 +318,22 @@ static int tx_publish(BtrfsTransaction *tx)
     if(rc==IFS_FS_OK)rc=tx_group_free_runs(tx,tx->chunk);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
     if(tx->child_count) {
-        uint64_t physical=tx->chunk->physical[0]+(tx->children_at-tx->chunk->logical);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->children,tx->child_count*r->node);
+        rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,2,tx->children);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(tx->chunk_leaf) {
-        uint64_t physical;
-        rc=physical_copy(r,tx->chunk_address,r->node,2,0,&physical);
-        if(rc!=IFS_FS_OK)return rc;
         btrfs_block_digest(r->checksum_type,tx->chunk_leaf,r->node);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->chunk_leaf,r->node);
+        rc=tx_write_logical(tx,tx->chunk_address,r->node,2,tx->chunk_leaf);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(tx->data_bytes) {
         uint64_t data_at=tx->fresh+tx->trees*(uint64_t)r->node;
-        uint64_t physical=tx->chunk->physical[0]+(data_at-tx->chunk->logical);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->data,tx->data_bytes);
+        rc=tx_write_logical(tx,data_at,tx->data_bytes,1,tx->data);
         if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned i=0;i<tx->trees;++i) {
-        uint64_t physical=tx->chunk->physical[0]+(le64(tx->leaf[i]+48)-tx->chunk->logical);
         btrfs_block_digest(r->checksum_type,tx->leaf[i],r->node);
-        rc=ifs_fs_host_write_bytes_v2(&r->host,physical,tx->leaf[i],r->node);
+        rc=tx_write_logical(tx,le64(tx->leaf[i]+48),r->node,2,tx->leaf[i]);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(r->host.flush(r->host.context))return IFS_FS_IO_ERROR;
