@@ -1045,6 +1045,20 @@ int btrfs_reader_stat(BtrfsReader *r, const char *path, IfsFsEntryV2 *out)
     if(!*name)name="/";
     return entry(&f,name,n,out);
 }
+/* Namespace creation needs an lstat-style existence check: parent symlinks
+ * are followed, but a final dangling symlink is still an existing directory
+ * entry and must never be replaced by OPEN_CREATE. */
+int btrfs_reader_stat_nofollow(BtrfsReader *r,const char *path,IfsFsEntryV2 *out)
+{
+    File f;
+    int rc=resolve_followed_entry(r,path,&f);
+    if(rc!=IFS_FS_OK)return rc;
+    const char *name=path;
+    for(const char *p=path;*p;++p)if(*p=='/')name=p+1;
+    size_t n=*name?strlen(name):1;
+    if(!*name)name="/";
+    return entry(&f,name,n,out);
+}
 int btrfs_reader_list(BtrfsReader *r, const char *path, uint32_t index, IfsFsEntryV2 *out)
 {
     File f;

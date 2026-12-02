@@ -963,7 +963,9 @@ static int open_mutating(void *volume,const char *path,uint32_t flags,void **out
     if(!parent){rc=IFS_FS_NO_MEMORY;goto done;}
     memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
     bool nofollow=(flags&IFS_FS_OPEN_NOFOLLOW)!=0;
-    rc=btrfs_reader_open_path(m->reader,parent,nofollow,true,&resolved,&size);
+    /* NOFOLLOW governs the final component only. Intermediate symlinks are
+     * ordinary namespace traversal and must resolve before creation. */
+    rc=btrfs_reader_open_path(m->reader,parent,false,true,&resolved,&size);
     if(rc!=IFS_FS_OK)goto done;
     size_t used=strlen(resolved);
     if(used>SIZE_MAX-length-2){rc=IFS_FS_NO_SPACE;goto done;}
@@ -974,7 +976,7 @@ static int open_mutating(void *volume,const char *path,uint32_t flags,void **out
     memcpy(candidate+used,base,length+1);
     char name[256];
     IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),.name=name,.name_capacity=sizeof(name)};
-    rc=btrfs_reader_stat(m->reader,candidate,&entry);
+    rc=btrfs_reader_stat_nofollow(m->reader,candidate,&entry);
     bool create=rc==IFS_FS_NOT_FOUND && (flags&IFS_FS_OPEN_CREATE);
     if(!create && rc!=IFS_FS_OK)goto done;
     if(!create && (flags&IFS_FS_OPEN_EXCLUSIVE)){rc=IFS_FS_EXISTS;goto done;}
