@@ -19,7 +19,7 @@ Btrfs, with native copy-on-write tree structures. This repository owns the forma
 
 ## 2. On-disk architecture and invariants
 
-Superblocks, chunk mappings and B-trees describe logical addresses and allocation; the reader validates tree identity, generation, key ordering, lengths and CRC32C, rejecting impossible root and log tree levels. Single-device SINGLE and DUP mappings are supported by the documented reader. Inline data is protected by leaf checksums; regular uncompressed data is verified through the checksum tree, including partial-sector reads. Sparse and preallocated extents read as zeroes.
+Superblocks, chunk mappings and B-trees describe logical addresses and allocation; the reader validates tree identity, generation, key ordering, lengths and CRC32C, rejecting impossible root and log tree levels. The canonical Common V2 reader authenticates the complete native device set and maps SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 and RAID6 chunks. It selects valid mirrors, reconstructs missing RAID5/6 data, and verifies regular and compressed extents through the checksum tree, including partial-sector reads. Inline data is protected by leaf checksums; sparse and preallocated extents read as zeroes.
 
 ## 3. Common V2 implementation and capabilities
 
@@ -27,7 +27,7 @@ The current native hosted descriptor exposes CORE create, rename, remove, write 
 
 ## 4. Integrity, mutation, allocation and recovery
 
-Active log replay, nested subvolume traversal, compressed or encrypted extents, unchecked regular data and other device profiles are outside the documented read path. Native formatting and relocation callbacks do not imply arbitrary writable subvolume or device-profile support. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success. Preserve original disk-format semantics; relocation and recovery are separate from ordinary file I/O.
+Hosted mutations use native copy-on-write transactions, delayed-reference/backreference updates, checksum publication and member-specific superblock/device items. Mirrored and striped writes are placed through the native chunk map; RAID5/6 writes update P/Q parity and scrub can reconstruct or repair damaged data and parity stripes. Snapshot create/delete/revert and file relocation publish replacement roots before retiring old extents. Active tree-log replay, encrypted extents, unsupported feature bits and unsupported tree shapes remain fail-closed rather than being approximated. The formatter deliberately creates the documented single-device profile; mounting and mutation support authenticated multi-device media. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success.
 
 ## 5. Build, installation and release
 

@@ -10,6 +10,7 @@ The current native hosted descriptor exposes CORE create, rename, remove, write 
 | --- | --- |
 | Published v1.0.11 | The Debian carrier provides a hosted metadata probe and mount. It has no freestanding namespace payload. |
 | Current source | Both profiles share the CRC32C verifier, logical-to-physical chunk mappings and bounded tree reader. Both use the Common V2 descriptor. |
+| Current production implementation | Canonical Common V2 authenticates all member devices; maps SINGLE, DUP, RAID0/1/1C3/1C4/10/5/6; performs mirrored and parity recovery; writes native CoW transactions, checksums, shared backreferences and P/Q parity; and publishes member-specific device items and superblocks. Snapshot and relocation operations use the same transaction engine. Implementation complete — testing pending. |
 | Real image | `btrfs-carrier-and-firmware-real-media` compares every byte through CORE, tests directory enumeration and distinct session handles, and repeats on 512-byte and 4096-byte logical sectors. |
 | Damaged media | The test damages both root-tree replicas on one copy and a different byte in a requested file sector on another. The metadata and data checks must return `IFS_FS_CORRUPT`. Injected host read failure must return `IFS_FS_IO_ERROR`. |
 | Image preservation | The test opens images read-only and checks their SHA-256 digests after exercising both profiles. |
