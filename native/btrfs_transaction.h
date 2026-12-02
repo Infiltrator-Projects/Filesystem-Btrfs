@@ -36,6 +36,19 @@ static uint8_t *tx_find(uint8_t *leaf, Key key, uint32_t *size)
     *size=le32(slot+21);
     return leaf+101+le32(slot+17);
 }
+/* Subvolume ROOT_ITEM keys may carry their creation transaction in offset;
+ * only the fixed internal trees are guaranteed to use offset zero. */
+static uint8_t *tx_find_root(uint8_t *leaf,uint64_t id,Key *key,uint32_t *size)
+{
+    uint32_t index=btrfs_slot_index(leaf,id,ROOT_ITEM,0);
+    if(index==le32(leaf+96))return NULL;
+    uint8_t *slot=leaf+101+25*index;
+    Key found=disk_key(slot);
+    if(found.id!=id || found.type!=ROOT_ITEM)return NULL;
+    *size=le32(slot+21);
+    if(key)*key=found;
+    return leaf+101+le32(slot+17);
+}
 static int tx_insert(BtrfsTransaction *tx,unsigned tree,Key key,uint32_t size,uint8_t **out)
 {
     uint32_t capacity=tree==TX_FILE?tx->file_capacity:tx->r->node;
@@ -172,7 +185,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     }
     if(!tx->chunk)return IFS_FS_UNSUPPORTED;
     uint32_t bytes;
-    uint8_t *item=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&bytes);
+    uint8_t *item=tx_find_root(roots,r->files.owner,NULL,&bytes);
     if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
     if(le64(item+208)&1)return IFS_FS_ACCESS;
     uint8_t *info=tx_find(tx->leaf[TX_FREE],(Key){tx->chunk->logical,198,tx->chunk->length},&bytes);
@@ -213,7 +226,9 @@ static int tx_move_roots(BtrfsTransaction *tx)
         infiltratr_store_le64(ref,1); infiltratr_store_le64(ref+8,tx->generation);
         infiltratr_store_le64(ref+16,2);ref[24]=176;infiltratr_store_le64(ref+25,old.owner);
         if(i!=TX_ROOT) {
-            uint8_t *item=tx_find(tx->leaf[TX_ROOT],(Key){old.owner,ROOT_ITEM,0},&size);
+            uint8_t *item=i==TX_FILE?
+                tx_find_root(tx->leaf[TX_ROOT],old.owner,NULL,&size):
+                tx_find(tx->leaf[TX_ROOT],(Key){old.owner,ROOT_ITEM,0},&size);
             if(!item || size<439 || le64(item+176)!=old.logical)return IFS_FS_CORRUPT;
             infiltratr_store_le64(item+160,tx->generation);
             infiltratr_store_le64(item+239,tx->generation);
@@ -1804,7 +1819,7 @@ int btrfs_reader_create_snapshot(BtrfsReader *r,const char *label,uint64_t *out)
     if(!item || size!=24 || r->node>tx.chunk->length-le64(item) ||
        r->node>r->total-tx.used){rc=IFS_FS_CORRUPT;goto done;}
     infiltratr_store_le64(item,le64(item)+r->node);tx.used+=r->node;
-    item=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&size);
+    item=tx_find_root(roots,r->files.owner,NULL,&size);
     if(!item || size!=439){rc=IFS_FS_UNSUPPORTED;goto done;}
     uint8_t parent_uuid[16]={0};
     if(!memcmp(item+247,parent_uuid,16) || le64(item+160)!=le64(item+239)) {
@@ -2147,7 +2162,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     if(index==le32(roots+96)){rc=IFS_FS_NOT_FOUND;goto done;}
     Key rootkey=disk_key(roots+101+25*index);
     uint8_t *item=tx_find(roots,rootkey,&size);
-    uint8_t *source=tx_find(roots,(Key){r->files.owner,ROOT_ITEM,0},&index);
+    uint8_t *source=tx_find_root(roots,r->files.owner,NULL,&index);
     if(rootkey.id!=id || rootkey.type!=ROOT_ITEM || !item || !source || size!=439 ||
        index!=439 || le64(item+208)!=1 || le32(item+216)!=1 ||
        le64(item+160)!=le64(item+239) || memcmp(item+263,source+247,16)) {
