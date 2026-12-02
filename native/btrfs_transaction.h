@@ -663,7 +663,7 @@ int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
 
 static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t offset,
                                   uint32_t logical,uint32_t disk_offset,uint32_t bytes,
-                                  unsigned codec,const uint8_t *data)
+                                  unsigned codec,const uint8_t *data,bool nodatasum)
 {
     BtrfsReader *r=tx->r;
     uint64_t at=tx->fresh+tx->trees*(uint64_t)r->node+disk_offset;
@@ -674,12 +674,14 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
     infiltratr_store_le64(p+16,1);p[24]=178;
     infiltratr_store_le64(p+25,5);infiltratr_store_le64(p+33,inode);
     infiltratr_store_le64(p+41,offset);infiltratr_store_le32(p+49,1);
-    unsigned width=btrfs_digest_size(r->checksum_type);
-    uint32_t sectors=bytes/r->sector;
-    rc=tx_insert(tx,TX_CSUM,(Key){UINT64_MAX-9,EXTENT_CSUM,at},sectors*width,&p);
-    if(rc!=IFS_FS_OK)return rc;
-    for(uint32_t i=0;i<sectors;++i)
-        btrfs_digest(r->checksum_type,data+(size_t)i*r->sector,r->sector,p+i*width);
+    if(!nodatasum) {
+        unsigned width=btrfs_digest_size(r->checksum_type);
+        uint32_t sectors=bytes/r->sector;
+        rc=tx_insert(tx,TX_CSUM,(Key){UINT64_MAX-9,EXTENT_CSUM,at},sectors*width,&p);
+        if(rc!=IFS_FS_OK)return rc;
+        for(uint32_t i=0;i<sectors;++i)
+            btrfs_digest(r->checksum_type,data+(size_t)i*r->sector,r->sector,p+i*width);
+    }
     rc=tx_insert(tx,TX_FILE,(Key){inode,EXTENT_DATA,offset},53,&p);
     if(rc!=IFS_FS_OK)return rc;
     infiltratr_store_le64(p,tx->generation);infiltratr_store_le64(p+8,logical);
@@ -699,12 +701,12 @@ static int tx_add_file_allocation(BtrfsTransaction *tx,uint64_t inode,uint64_t o
  * contiguous write buffer. Physical allocation records and checksums use
  * the sector-rounded encoded length, while file items retain logical size. */
 static int tx_write_data_extents(BtrfsTransaction *tx,uint64_t inode,uint64_t offset,
-                                 unsigned codec)
+                                 unsigned codec,bool nodatasum)
 {
     BtrfsReader *r=tx->r;
     uint32_t logical=tx->data_bytes;
     if(!codec || logical<=r->sector)
-        return tx_add_file_allocation(tx,inode,offset,logical,0,logical,0,tx->data);
+        return tx_add_file_allocation(tx,inode,offset,logical,0,logical,0,tx->data,nodatasum);
     uint8_t *packed=allocate(r,logical);
     if(!packed)return IFS_FS_NO_MEMORY;
     uint32_t used=0;
@@ -717,7 +719,8 @@ static int tx_write_data_extents(BtrfsTransaction *tx,uint64_t inode,uint64_t of
         if(rc!=IFS_FS_OK)break;
         unsigned actual=stored?codec:0;
         if(!stored){stored=amount;memcpy(packed+used,tx->data+pos,amount);}
-        rc=tx_add_file_allocation(tx,inode,offset+pos,amount,used,stored,actual,packed+used);
+        rc=tx_add_file_allocation(tx,inode,offset+pos,amount,used,stored,actual,
+                                  packed+used,nodatasum);
         if(rc!=IFS_FS_OK)break;
         pos+=amount;used+=stored;
     }
@@ -855,6 +858,7 @@ static int tx_insert_slice(BtrfsTransaction *tx,Key key,const uint8_t old[53],
 static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
                             const void *source,uint32_t bytes,bool truncate,unsigned codec)
 {
+    bool nodatasum=(file.inode.flags&BTRFS_INODE_NODATASUM)!=0;
     uint64_t end=offset+bytes, start=offset-offset%r->sector;
     if(end>UINT64_MAX-(r->sector-1u))return IFS_FS_UNSUPPORTED;
     uint64_t rounded=(end+r->sector-1u)&~((uint64_t)r->sector-1u);
@@ -871,7 +875,8 @@ static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
         stop=shrinking?UINT64_MAX:start+span;
     }
     unsigned width=btrfs_digest_size(r->checksum_type);
-    if(!width || span>UINT32_MAX || span/r->sector>(r->node-126u)/width)
+    if((!nodatasum && !width) || span>UINT32_MAX ||
+       (!nodatasum && span/r->sector>(r->node-126u)/width))
         return IFS_FS_UNSUPPORTED;
     BtrfsTransaction tx={0};
     int rc=tx_open(&tx,r,(uint32_t)span,true);
@@ -961,7 +966,7 @@ static int tx_change_window(BtrfsReader *r,File file,uint64_t offset,
         hole[20]=1;infiltratr_store_le64(hole+45,start-previous);
     }
     if(span) {
-        rc=tx_write_data_extents(&tx,file.id,start,codec);
+        rc=tx_write_data_extents(&tx,file.id,start,codec,nodatasum);
         if(rc!=IFS_FS_OK)goto done;
     }
     if(truncate && !shrinking && !r->implicit_holes) {
@@ -1004,9 +1009,13 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     if(file.inode.flags & ((1u<<2)|(1u<<6)))return IFS_FS_ACCESS;
     if((file.inode.flags & (1u<<7)) && (truncate || offset!=file.inode.size))
         return IFS_FS_ACCESS;
+    if((file.inode.flags&BTRFS_INODE_NODATACOW) &&
+       !(file.inode.flags&BTRFS_INODE_NODATASUM))return IFS_FS_CORRUPT;
     /* SYNC is already satisfied by the durable Common transaction. NODUMP
-     * and NOATIME do not alter file-data layout; preserve them while writing
-     * instead of rejecting an otherwise ordinary native inode. */
+     * and NOATIME do not alter file-data layout. NODATACOW data may still
+     * acquire a private CoW extent when its allocation cannot be overwritten
+     * safely (the same rule used after snapshots); the inode retains its
+     * native NODATACOW policy and the replacement extent remains NODATASUM. */
     if(file.inode.flags&~(uint64_t)BTRFS_INODE_FILE_OPERATION_FLAGS)
         return IFS_FS_UNSUPPORTED;
     unsigned codec=0;
@@ -1014,6 +1023,8 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
         rc=tx_file_compression(r,file,&codec);
         if(rc!=IFS_FS_OK)return rc;
     }
+    if((file.inode.flags&BTRFS_INODE_NODATASUM) && codec)
+        return IFS_FS_UNSUPPORTED;
     if(!planning && ((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE)))return IFS_FS_ACCESS;
     if(!relocate && ((!truncate && !bytes) || (truncate && offset==file.inode.size)))return IFS_FS_OK;
@@ -1029,8 +1040,10 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     uint64_t size=truncate?offset:(end>file.inode.size?end:file.inode.size);
     uint64_t allocated=0;
     if(relocate || size>=r->sector || size+21u>r->node/2) {
+        bool nodatasum=(file.inode.flags&BTRFS_INODE_NODATASUM)!=0;
         unsigned width=btrfs_digest_size(r->checksum_type);
-        if(!width || size>(uint64_t)((r->node-126)/width)*r->sector)
+        if((!nodatasum && !width) ||
+           (!nodatasum && size>(uint64_t)((r->node-126)/width)*r->sector))
             return IFS_FS_UNSUPPORTED;
         allocated=((size+r->sector-1)/r->sector)*r->sector;
         if(allocated>UINT32_MAX)return IFS_FS_UNSUPPORTED;
@@ -1070,7 +1083,8 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     }
     if(rc==IFS_FS_OK && allocated) {
         tx.data=plain;plain=NULL;
-        rc=tx_write_data_extents(&tx,file.id,0,codec);
+        rc=tx_write_data_extents(&tx,file.id,0,codec,
+            (file.inode.flags&BTRFS_INODE_NODATASUM)!=0);
     } else if(rc==IFS_FS_OK && size) {
         uint8_t *extent;
         rc=tx_insert(&tx,TX_FILE,key,21+(uint32_t)size,&extent);
