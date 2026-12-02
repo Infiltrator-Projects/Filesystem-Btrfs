@@ -1344,15 +1344,30 @@ static int map_extent(BtrfsReader *r,Key k,const uint8_t *p,uint32_t size,void *
     if(size<21u || k.offset%r->sector)return IFS_FS_CORRUPT;
     if(k.offset>=m->size)return IFS_FS_OK;
     if(k.offset<m->logical)return IFS_FS_CORRUPT;
-    if(k.offset!=m->logical || p[16] || p[17] || le16(p+18) || p[20]!=1u)
-        return IFS_FS_UNSUPPORTED;
-    if(size!=53u)return IFS_FS_CORRUPT;
+    if(k.offset!=m->logical) {
+        if(!r->implicit_holes)return IFS_FS_CORRUPT;
+        finish_map_run(m);m->logical=k.offset;
+    }
+    if(p[16] || p[17] || le16(p+18))return IFS_FS_UNSUPPORTED;
+    if(!p[20]) {
+        const uint64_t ram=le64(p+8);
+        if(k.offset || !ram || ram!=m->size || size-21u!=ram)return IFS_FS_CORRUPT;
+        finish_map_run(m);m->logical=ram;
+        return IFS_FS_OK;
+    }
+    if(p[20]==2u)return IFS_FS_UNSUPPORTED; /* preserve unwritten reservations */
+    if(p[20]!=1u || size!=53u)return IFS_FS_CORRUPT;
     const uint64_t ram=le64(p+8),disk=le64(p+21),disk_len=le64(p+29),
                    delta=le64(p+37),len=le64(p+45);
-    if(!disk)return IFS_FS_UNSUPPORTED;
-    if(!len || len%r->sector || disk%r->sector || disk_len%r->sector ||
-       delta%r->sector || ram!=disk_len || delta>disk_len ||
-       len>disk_len-delta || disk_len>UINT64_MAX-disk)
+    if(!len || len%r->sector || len>m->size-m->logical)return IFS_FS_CORRUPT;
+    if(!disk) {
+        if(disk_len || delta || p[20]!=1u)return IFS_FS_CORRUPT;
+        finish_map_run(m);m->logical+=len;
+        return IFS_FS_OK;
+    }
+    if(disk%r->sector || disk_len%r->sector || delta%r->sector ||
+       ram!=disk_len || delta>disk_len || len>disk_len-delta ||
+       disk_len>UINT64_MAX-disk)
         return IFS_FS_CORRUPT;
     const uint64_t at=disk+delta;
     const uint64_t length=len<m->size-m->logical?len:m->size-m->logical;
@@ -1390,7 +1405,10 @@ int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
     FileMap m={.size=f.inode.size,.first=first,.capacity=capacity,.out=out};
     rc=range(r,f.tree,f.id,EXTENT_DATA,map_extent,&m);
     if(rc!=IFS_FS_OK)return rc;
-    if(m.logical!=m.size)return IFS_FS_UNSUPPORTED;
+    if(m.logical!=m.size) {
+        if(!r->implicit_holes)return IFS_FS_CORRUPT;
+        finish_map_run(&m);m.logical=m.size;
+    }
     finish_map_run(&m);
     *written=m.count;
     return m.count?IFS_FS_OK:IFS_FS_END;

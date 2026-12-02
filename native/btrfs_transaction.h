@@ -1710,7 +1710,10 @@ static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs)
     FileMap m={.size=file.inode.size};
     int rc=range(r,file.tree,file.id,EXTENT_DATA,map_extent,&m);
     if(rc!=IFS_FS_OK)return rc;
-    if(m.logical!=m.size)return IFS_FS_UNSUPPORTED;
+    if(m.logical!=m.size) {
+        if(!r->implicit_holes)return IFS_FS_CORRUPT;
+        finish_map_run(&m);m.logical=m.size;
+    }
     finish_map_run(&m);
     *runs=m.index;
     return IFS_FS_OK;
