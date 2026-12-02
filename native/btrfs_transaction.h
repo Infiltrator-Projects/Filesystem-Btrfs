@@ -201,6 +201,46 @@ static int tx_collect_files(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
+/* Load a level-zero or level-one filesystem tree into the same flat editable
+ * record form used by live transactions. The caller owns the returned block. */
+static int tx_flatten_tree(BtrfsReader *r,Tree tree,uint8_t **out,uint32_t *capacity)
+{
+    uint8_t *root=NULL;uint32_t children;
+    int rc=load_node(r,tree,NULL,NULL,&root,&children);
+    if(rc!=IFS_FS_OK)return rc;
+    if(!tree.level) {
+        if(r->node>UINT32_MAX/3u){release(r,root);return IFS_FS_NO_MEMORY;}
+        uint32_t bytes=3u*r->node;uint8_t *flat=allocate(r,bytes);
+        if(!flat){release(r,root);return IFS_FS_NO_MEMORY;}
+        memset(flat,0,bytes);memcpy(flat,root,r->node);release(r,root);
+        *out=flat;*capacity=bytes;return IFS_FS_OK;
+    }
+    if(tree.level!=1 || !children){release(r,root);return IFS_FS_UNSUPPORTED;}
+    if(children>UINT32_MAX/r->node-3u){release(r,root);return IFS_FS_NO_MEMORY;}
+    uint32_t bytes=(children+3u)*r->node;
+    uint8_t *flat=allocate(r,bytes);
+    if(!flat){release(r,root);return IFS_FS_NO_MEMORY;}
+    memset(flat,0,bytes);memcpy(flat,root,96);flat[100]=0;
+    for(uint32_t i=0;i<children;++i) {
+        uint8_t *slot=root+101+33*i,*leaf=NULL;Key first=disk_key(slot),limit;
+        Tree branch={le64(slot+17),le64(slot+25),tree.owner,0};uint32_t count;
+        if(i+1<children)limit=disk_key(slot+33);
+        rc=load_node(r,branch,&first,i+1<children?&limit:NULL,&leaf,&count);
+        if(rc==IFS_FS_OK && le64(leaf+88)!=tree.owner)rc=IFS_FS_CORRUPT;
+        for(uint32_t j=0;rc==IFS_FS_OK && j<count;++j) {
+            uint8_t *source=leaf+101+25*j,*dest;Key k=disk_key(source);
+            uint32_t size=le32(source+21);
+            rc=btrfs_leaf_insert(flat,bytes,k.id,k.type,k.offset,size,&dest);
+            if(rc==IFS_FS_OK)memcpy(dest,leaf+101+le32(source+17),size);
+        }
+        release(r,leaf);
+        if(rc!=IFS_FS_OK)break;
+    }
+    release(r,root);
+    if(rc!=IFS_FS_OK){release(r,flat);return rc;}
+    *out=flat;*capacity=bytes;return IFS_FS_OK;
+}
+
 static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes,
                         uint64_t *logical)
 {
@@ -2396,7 +2436,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     if(parent.flags&BTRFS_INODE_WRITE_PROTECTED)return IFS_FS_ACCESS;
     if(parent.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
         return IFS_FS_UNSUPPORTED;
-    BtrfsTransaction tx={.compact_only=true};
+    BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,true);
     uint8_t *restored=NULL;
     if(rc!=IFS_FS_OK)goto done;
@@ -2404,7 +2444,7 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     Root snap;
     rc=lookup_root(r,id,&snap);
     if(rc!=IFS_FS_OK)goto done;
-    if(snap.tree.level || snap.directory!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
+    if(snap.tree.level>1 || snap.directory!=r->root_inode){rc=IFS_FS_UNSUPPORTED;goto done;}
     uint32_t index,size;Key rootkey;
     uint8_t *item=tx_find_root(roots,id,&rootkey,&size);
     if(!item){rc=IFS_FS_NOT_FOUND;goto done;}
@@ -2429,9 +2469,10 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
     uint32_t n=size-18;
     char name[256];memcpy(name,link+18,n);name[n]=0;
     uint64_t sequence=le64(link+8);
-    uint32_t count;
-    rc=load_node(r,snap.tree,NULL,NULL,&restored,&count);
+    uint32_t restored_capacity;
+    rc=tx_flatten_tree(r,snap.tree,&restored,&restored_capacity);
     if(rc!=IFS_FS_OK)goto done;
+    uint32_t count=le32(restored+96);
     DirectorySearch collision={.match=name,.length=n};
     for(uint32_t i=0;i<count;++i) {
         uint8_t *slot=restored+101+25*i;
@@ -2458,8 +2499,11 @@ int btrfs_reader_revert_snapshot(BtrfsReader *r,uint64_t id,uint32_t flags)
         if(rc!=IFS_FS_OK)goto done;
     }
     /* Keep the active root header so the CoW publisher validates its former
-     * owner and allocation generation. Install the snapshot's item table. */
-    memcpy(live+96,restored+96,r->node-96);
+     * owner and allocation generation. Replace its flat record table with
+     * the snapshot table; publication repartitions it into native leaves. */
+    memcpy(restored,live,96);
+    release(r,live);tx.leaf[TX_FILE]=restored;tx.file_capacity=restored_capacity;
+    restored=NULL;
     Key names[]={{r->root_inode,DIR_ITEM,btrfs_name_hash((const uint8_t *)name,n)},
                  {r->root_inode,DIR_INDEX,sequence}};
     for(unsigned i=0;i<2;++i) {
