@@ -463,44 +463,6 @@ static int tx_append_xattr(BtrfsTransaction *tx,uint64_t inode,const char *key,
     return IFS_FS_OK;
 }
 
-/* Namespace mutations follow symlinks in parent components while retaining
- * the final component as the directory entry being changed. open_path owns
- * loop detection, relative-link expansion and subvolume-boundary handling. */
-static int tx_followed_directory(BtrfsReader *r,const char *path,File *out)
-{
-    char *canonical=NULL;uint64_t size=0;
-    int rc=btrfs_reader_open_path(r,path,false,true,&canonical,&size);
-    if(rc==IFS_FS_OK) {
-        const char *name;size_t bytes;
-        rc=resolve(r,canonical,out,&name,&bytes);
-    }
-    release(r,canonical);
-    return rc;
-}
-
-static int tx_followed_entry(BtrfsReader *r,const char *path,File *out)
-{
-    if(!path || *path!='/')return IFS_FS_INVALID;
-    if(!path[1])return tx_followed_directory(r,path,out);
-    const char *base=path;
-    for(const char *p=path;*p;++p)if(*p=='/')base=p+1;
-    size_t length=strlen(base),prefix=(size_t)(base-path);
-    if(!length || length>255 || (length==1 && *base=='.') ||
-       (length==2 && !memcmp(base,"..",2)))return IFS_FS_INVALID;
-    char *parent=allocate(r,prefix+1);
-    if(!parent)return IFS_FS_NO_MEMORY;
-    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
-    File dir;
-    int rc=tx_followed_directory(r,parent,&dir);
-    release(r,parent);
-    if(rc!=IFS_FS_OK)return rc;
-    DirectorySearch entry={.match=base,.length=(uint32_t)length};
-    rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&entry);
-    if(rc!=IFS_FS_OK || !entry.found)return rc==IFS_FS_OK?IFS_FS_NOT_FOUND:rc;
-    *out=dir;
-    return follow(r,out,&entry);
-}
-
 static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const char *target,
                           const File *linked)
 {
@@ -520,7 +482,7 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     if(!parent)return IFS_FS_NO_MEMORY;
     memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
     File dir;
-    int rc=tx_followed_directory(r,parent,&dir);
+    int rc=resolve_followed_directory(r,parent,&dir);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((dir.inode.mode & 0170000u)!=0040000u)return IFS_FS_INVALID;
@@ -698,7 +660,7 @@ int btrfs_reader_hardlink(BtrfsReader *r,const char *existing,const char *path)
 {
     if(!r)return IFS_FS_INVALID;
     File f;
-    int rc=tx_followed_entry(r,existing,&f);
+    int rc=resolve_followed_entry(r,existing,&f);
     if(rc!=IFS_FS_OK)return rc;
     if(f.tree.owner!=5 || f.subvolume_stub || f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))
         return IFS_FS_ACCESS;
@@ -1169,7 +1131,7 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
     if(!r || (!truncate && bytes && !source) || bytes>UINT64_MAX-offset)
         return IFS_FS_INVALID;
     File f;
-    int rc=tx_followed_entry(r,path,&f);
+    int rc=resolve_followed_entry(r,path,&f);
     return rc==IFS_FS_OK ? tx_change_data(r,f,offset,source,bytes,truncate,false,false) : rc;
 }
 
@@ -1223,7 +1185,7 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if(!r || !update || update->structure_bytes<sizeof(*update) ||
        !update->mask || (update->mask&~IFS_FS_METADATA_ALL))return IFS_FS_INVALID;
     File f;
-    int rc=tx_followed_entry(r,path,&f);
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
     uint64_t mutable_attributes=BTRFS_INODE_MUTABLE_ATTRIBUTES;
@@ -1390,7 +1352,7 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
     if(!parent)return IFS_FS_NO_MEMORY;
     memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
     File dir;
-    int rc=tx_followed_directory(r,parent,&dir);
+    int rc=resolve_followed_directory(r,parent,&dir);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if(dir.tree.owner!=5 || dir.subvolume_stub)return IFS_FS_UNSUPPORTED;
@@ -1449,7 +1411,7 @@ static int tx_path(BtrfsReader *r,const char *path,TxPath *out)
     char *parent=allocate(r,prefix+1);
     if(!parent)return IFS_FS_NO_MEMORY;
     memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
-    int rc=tx_followed_directory(r,parent,&out->parent);
+    int rc=resolve_followed_directory(r,parent,&out->parent);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((out->parent.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
@@ -1637,7 +1599,7 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
        !(n>8 && !memcmp(key,"trusted.",8)) && !(n>9 && !memcmp(key,"security.",9)))
         return IFS_FS_UNSUPPORTED;
     File f;
-    int rc=tx_followed_entry(r,path,&f);
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
@@ -2053,7 +2015,7 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
      * tx_open still validates every child and the allocation backrefs. */
     if(policy || r->files.level>1 || r->files.owner!=5)return IFS_FS_UNSUPPORTED;
     File target;
-    int rc=tx_followed_entry(r,path,&target);
+    int rc=resolve_followed_entry(r,path,&target);
     if(rc!=IFS_FS_OK)return rc;
     bool whole=!strcmp(path,"/");
     if(!whole && (target.tree.owner!=5 || (target.inode.mode&0170000u)!=0100000u))

@@ -559,6 +559,42 @@ static int resolve(BtrfsReader *r, const char *path, File *f, const char **name,
         ++path;
     }
 }
+
+/* Follow symlinks in parent components while leaving the final directory
+ * entry untouched for stat, metadata, xattr, readlink and namespace calls. */
+static int resolve_followed_directory(BtrfsReader *r,const char *path,File *out)
+{
+    char *canonical=NULL;uint64_t size=0;
+    int rc=btrfs_reader_open_path(r,path,false,true,&canonical,&size);
+    if(rc==IFS_FS_OK) {
+        const char *name;size_t bytes;
+        rc=resolve(r,canonical,out,&name,&bytes);
+    }
+    release(r,canonical);
+    return rc;
+}
+static int resolve_followed_entry(BtrfsReader *r,const char *path,File *out)
+{
+    if(!path || *path!='/')return IFS_FS_INVALID;
+    if(!path[1])return resolve_followed_directory(r,path,out);
+    const char *base=path;
+    for(const char *p=path;*p;++p)if(*p=='/')base=p+1;
+    size_t length=strlen(base),prefix=(size_t)(base-path);
+    if(!length || length>255 || (length==1 && *base=='.') ||
+       (length==2 && !memcmp(base,"..",2)))return IFS_FS_INVALID;
+    char *parent=allocate(r,prefix+1);
+    if(!parent)return IFS_FS_NO_MEMORY;
+    memcpy(parent,path,prefix);parent[prefix==1?1:prefix-1]=0;
+    File dir;
+    int rc=resolve_followed_directory(r,parent,&dir);
+    release(r,parent);
+    if(rc!=IFS_FS_OK)return rc;
+    DirectorySearch entry={.match=base,.length=(uint32_t)length};
+    rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&entry);
+    if(rc!=IFS_FS_OK || !entry.found)return rc==IFS_FS_OK?IFS_FS_NOT_FOUND:rc;
+    *out=dir;
+    return follow(r,out,&entry);
+}
 static int entry(const File *f, const char *name, size_t n, IfsFsEntryV2 *out)
 {
     if (!out || out->structure_bytes < sizeof(*out) || !out->name)
@@ -911,9 +947,7 @@ int btrfs_reader_metadata(BtrfsReader *r,const char *path,IfsFsMetadataV2 *out)
 {
     if(!out || out->structure_bytes<sizeof(*out)) return IFS_FS_INVALID;
     File f;
-    const char *name;
-    size_t length;
-    int rc=resolve(r,path,&f,&name,&length);
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc) return rc;
     *out=(IfsFsMetadataV2){.structure_bytes=sizeof(*out),
         .mask=IFS_FS_METADATA_CREATED|IFS_FS_METADATA_MODIFIED|
@@ -964,7 +998,7 @@ int btrfs_reader_get_xattr(BtrfsReader *r,const char *path,const char *key,
     *bytes=0u;
     uint32_t length=0u;while(length<=255u && key[length])++length;
     if(!length || length>255u)return IFS_FS_INVALID;
-    File f;const char *name;size_t n;int rc=resolve(r,path,&f,&name,&n);
+    File f;int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if (f.subvolume_stub)
         return IFS_FS_NOT_FOUND;
@@ -985,17 +1019,18 @@ int btrfs_reader_get_acl(BtrfsReader *r,const char *path,void *data,
 int btrfs_reader_stat(BtrfsReader *r, const char *path, IfsFsEntryV2 *out)
 {
     File f;
-    const char *name;
-    size_t n;
-    int rc = resolve(r, path, &f, &name, &n);
-    return rc == IFS_FS_OK ? entry(&f, name, n, out) : rc;
+    int rc = resolve_followed_entry(r, path, &f);
+    if(rc!=IFS_FS_OK)return rc;
+    const char *name=path;
+    for(const char *p=path;*p;++p)if(*p=='/')name=p+1;
+    size_t n=*name?strlen(name):1;
+    if(!*name)name="/";
+    return entry(&f,name,n,out);
 }
 int btrfs_reader_list(BtrfsReader *r, const char *path, uint32_t index, IfsFsEntryV2 *out)
 {
     File f;
-    const char *name;
-    size_t n;
-    int rc = resolve(r, path, &f, &name, &n);
+    int rc = resolve_followed_entry(r, path, &f);
     if (rc != IFS_FS_OK)
         return rc;
     if ((f.inode.mode & 0170000u) != 0040000u)
@@ -1228,8 +1263,8 @@ static int read_contents(BtrfsReader *r,const File *f,uint64_t offset,void *out,
 }
 int btrfs_reader_read(BtrfsReader *r, const char *path, uint64_t offset, void *out, uint32_t bytes)
 {
-    File f;const char *name;size_t n;
-    int rc=resolve(r,path,&f,&name,&n);
+    File f;
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if((f.inode.mode&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
     return read_contents(r,&f,offset,out,bytes);
@@ -1321,8 +1356,8 @@ int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
 {
     if(!written)return IFS_FS_INVALID;
     *written=0u;
-    File f;const char *name;size_t n;
-    int rc=resolve(r,path,&f,&name,&n);
+    File f;
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if((f.inode.mode&0170000u)!=0120000u)return IFS_FS_INVALID;
     if(!f.inode.size || f.inode.size>=capacity || f.inode.size>UINT32_MAX || !out)
@@ -1410,9 +1445,7 @@ int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
     *written=0u;
     if(!r || !out || !capacity)return IFS_FS_INVALID;
     File f;
-    const char *name;
-    size_t n;
-    int rc=resolve(r,path,&f,&name,&n);
+    int rc=resolve_followed_entry(r,path,&f);
     if(rc!=IFS_FS_OK)return rc;
     if((f.inode.mode&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
     if(!f.inode.size)return IFS_FS_END;
