@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copy-on-write transactions for private internal roots and level-one file,
- * checksum and UUID trees in single-device SINGLE/DUP metadata groups, with
- * file payloads placed in the applicable data or mixed group.
+ * checksum and UUID trees in native SINGLE, DUP, mirrored, striped and parity
+ * metadata groups, with file payloads placed in the applicable data or mixed
+ * group across the authenticated member-device set.
  * All edits are made to heap copies. Allocate replacement blocks from the
  * committed allocation trees, flush their contents, then publish the roots.
  */

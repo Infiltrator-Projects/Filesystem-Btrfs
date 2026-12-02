@@ -206,10 +206,10 @@ static int read_file(void *handle, const char *path, uint64_t offset, void *out,
     return m ? finished(m, btrfs_reader_read(m->reader, path, offset, out, bytes)) : IFS_FS_INVALID;
 }
 
-/* Canonical handles retain a path within the immutable mounted generation.
- * Btrfs tree roots are fixed for this read-only session, so re-resolving that
- * path cannot cross into a newer transaction. Per-handle serialization keeps
- * directory cursors exact and makes close race-free. */
+/* Canonical handles retain a path within the mounted generation. Mutations
+ * fence concurrent handles while publishing the replacement roots, so a
+ * re-resolved path cannot observe a partly published transaction. Per-handle
+ * serialization keeps directory cursors exact and makes close race-free. */
 static OpenHandle *find_open(Mount *m,void *token,uint32_t directory)
 {
     for(OpenHandle *state=m->handles;state;state=state->next)
@@ -713,14 +713,7 @@ static int set_volume_label(void *handle,const char *label)
 }
 static int sync_volume(void *handle)
 {
-    Mount *m=acquire(handle);if(!m)return IFS_FS_INVALID;
-    int rc=IFS_FS_OK;
-    if(!(m->host.capabilities&IFS_FS_HOST_READ_ONLY)) {
-        if(!(m->host.capabilities&IFS_FS_HOST_DURABLE) || !m->host.flush)
-            rc=IFS_FS_ACCESS;
-        else if(m->host.flush(m->host.context)!=0)rc=IFS_FS_IO_ERROR;
-    }
-    return finished(m,rc);
+    Mount *m=acquire(handle);return m?finished(m,btrfs_reader_sync(m->reader)):IFS_FS_INVALID;
 }
 static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
 {

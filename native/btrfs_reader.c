@@ -1136,6 +1136,18 @@ int btrfs_reader_set_label(BtrfsReader *r,const char *label)
 done:
     release(r,raw);release(r,source);return rc;
 }
+int btrfs_reader_sync(BtrfsReader *r)
+{
+    if(!r)return IFS_FS_INVALID;
+    for(size_t member=0;member<r->member_count;++member) {
+        IfsFsHostRuntimeV2 *host=&r->members[member].host;
+        if(host->capabilities&IFS_FS_HOST_READ_ONLY)continue;
+        if(!(host->capabilities&IFS_FS_HOST_DURABLE) || !host->flush)
+            return IFS_FS_ACCESS;
+        if(host->flush(host->context))return IFS_FS_IO_ERROR;
+    }
+    return IFS_FS_OK;
+}
 /* Compare all in-range mirrors using the same source preference and
  * address-specific checksum as repair. A stale mirror can be individually
  * checksum-valid while describing an older committed root. */
@@ -2652,7 +2664,10 @@ void btrfs_reader_close(BtrfsReader *r)
 bool btrfs_reader_stale(const BtrfsReader *r) { return r->stale; }
 bool btrfs_reader_same_device(const BtrfsReader *a,const BtrfsReader *b)
 {
-    return !memcmp(a->fsid,b->fsid,16) && !memcmp(a->device_uuid,b->device_uuid,16);
+    /* Every member has its own device UUID, but the filesystem UUID is shared
+     * by the complete device set.  Mounting through a different member must
+     * therefore still collide with an existing writer for the same volume. */
+    return !memcmp(a->fsid,b->fsid,16);
 }
 #ifndef IFS_BTRFS_FIRMWARE
 #include "btrfs_transaction.h"
