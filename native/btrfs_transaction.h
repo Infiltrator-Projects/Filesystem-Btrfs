@@ -486,7 +486,12 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((dir.inode.mode & 0170000u)!=0040000u)return IFS_FS_INVALID;
-    if(dir.subvolume_stub || dir.tree.owner!=5 || (dir.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
+    if(dir.subvolume_stub || dir.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    /* Append-only directories may gain new names, but immutable/read-only
+     * directories may not. Runtime flags do not change the tree layout. */
+    if(dir.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE))return IFS_FS_ACCESS;
+    if(dir.inode.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     DirectorySearch existing={.match=base,.length=(uint32_t)n};
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&existing);
     if(rc!=IFS_FS_OK || existing.found)return rc!=IFS_FS_OK?rc:IFS_FS_EXISTS;
@@ -1225,7 +1230,10 @@ int btrfs_reader_remove(BtrfsReader *r,const char *path)
     int rc=resolve(r,parent,&dir,&name,&len);
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
-    if(dir.tree.owner!=5 || dir.subvolume_stub || (dir.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
+    if(dir.tree.owner!=5 || dir.subvolume_stub)return IFS_FS_UNSUPPORTED;
+    if(dir.inode.flags&BTRFS_INODE_WRITE_PROTECTED)return IFS_FS_ACCESS;
+    if(dir.inode.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     if((dir.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
     DirectorySearch d={.match=base,.length=(uint32_t)bytes};
     rc=range(r,dir.tree,dir.id,DIR_INDEX,dir_item,&d);
@@ -1311,8 +1319,9 @@ static int tx_path(BtrfsReader *r,const char *path,TxPath *out)
     release(r,parent);
     if(rc!=IFS_FS_OK)return rc;
     if((out->parent.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
-    if(out->parent.tree.owner!=5 || out->parent.subvolume_stub ||
-       (out->parent.inode.flags&~BTRFS_COMPRESSION_FLAGS))return IFS_FS_UNSUPPORTED;
+    if(out->parent.tree.owner!=5 || out->parent.subvolume_stub)return IFS_FS_UNSUPPORTED;
+    if(out->parent.inode.flags&~(uint64_t)BTRFS_INODE_DIRECTORY_OPERATION_FLAGS)
+        return IFS_FS_UNSUPPORTED;
     out->name=name;out->length=length;
     out->entry=(DirectorySearch){.match=name,.length=(uint32_t)length};
     return range(r,out->parent.tree,out->parent.id,DIR_INDEX,dir_item,&out->entry);
@@ -1361,6 +1370,9 @@ int btrfs_reader_rename(BtrfsReader *r,const char *old_path,const char *new_path
         if(to.entry.location.type==INODE_ITEM && to.entry.location.id==f.id)return IFS_FS_OK;
         return IFS_FS_EXISTS;
     }
+    if(from.parent.inode.flags&BTRFS_INODE_WRITE_PROTECTED ||
+       to.parent.inode.flags&(BTRFS_INODE_READONLY|BTRFS_INODE_IMMUTABLE))
+        return IFS_FS_ACCESS;
     BtrfsTransaction tx={0};
     rc=tx_open(&tx,r,0,false);
     if(rc!=IFS_FS_OK)goto done;
