@@ -163,7 +163,8 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
     uint32_t size;
     uint8_t *info=tx_find(tx->leaf[TX_FREE],
         (Key){chunk->logical,198,chunk->length},&size);
-    if(!info || size!=8 || le32(info+4))return IFS_FS_UNSUPPORTED;
+    if(!info || size!=8)return IFS_FS_CORRUPT;
+    if(le32(info+4)&~1u)return IFS_FS_UNSUPPORTED;
     uint64_t cursor=chunk->physical[0],end=cursor+chunk->length;
     while(cursor<end) {
         IfsFsAllocationRangeV2 spans[16];uint32_t count;
@@ -340,18 +341,75 @@ static int tx_move_roots(BtrfsTransaction *tx)
     return IFS_FS_OK;
 }
 
-/* Rebuild only this group's extent-form free-space runs from its complete
- * edited allocation leaf. Ownership and used-byte totals do not change when
- * replacing an equal number of private metadata leaves. */
+/* Mark one free run in the group's existing bitmap items. Bitmap keys divide
+ * the complete block group into sector-indexed, little-endian bit ranges. */
+static int tx_bitmap_free_run(BtrfsTransaction *tx,const Mapping *group,
+                              uint64_t at,uint64_t bytes)
+{
+    BtrfsReader *r=tx->r;uint8_t *leaf=tx->leaf[TX_FREE];
+    uint64_t stop=at+bytes;
+    if(!bytes || at%r->sector || bytes%r->sector || stop<at ||
+       at<group->logical || stop>group->logical+group->length)return IFS_FS_CORRUPT;
+    for(unsigned i=0;i<le32(leaf+96) && at<stop;++i) {
+        uint8_t *slot=leaf+101+25*i;Key k=disk_key(slot);
+        if(k.type!=200)continue;
+        if(!k.offset || k.offset>UINT64_MAX-k.id)return IFS_FS_CORRUPT;
+        if(k.id>=stop || k.id+k.offset<=at)continue;
+        if(k.id%r->sector || k.offset%r->sector ||
+           k.id<group->logical || k.id>group->logical+group->length ||
+           k.offset>group->logical+group->length-k.id)return IFS_FS_CORRUPT;
+        uint64_t sectors=k.offset/r->sector;
+        uint32_t size=le32(slot+21);
+        if(sectors>UINT32_MAX*UINT64_C(8) || size!=(sectors+7u)/8u)
+            return IFS_FS_CORRUPT;
+        uint8_t *bitmap=leaf+101+le32(slot+17);
+        uint64_t first=at>k.id?(at-k.id)/r->sector:0;
+        uint64_t last=stop<k.id+k.offset?(stop-k.id)/r->sector:sectors;
+        for(uint64_t bit=first;bit<last;++bit)
+            bitmap[bit/8u]|=(uint8_t)(1u<<(bit%8u));
+    }
+    return IFS_FS_OK;
+}
+
+/* Rebuild only this group's native free-space representation from its complete
+ * edited allocation leaf. Extent-form groups receive extent keys; bitmap-form
+ * groups retain their on-disk bitmap partition and have their bits regenerated.
+ * Ownership and used-byte totals do not change while replacing private leaves. */
 static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
 {
     uint8_t *free_leaf=tx->leaf[TX_FREE],*extents=tx->leaf[TX_EXTENT];
     uint64_t start=group->logical,end=start+group->length,cursor=start;
-    for(unsigned i=le32(free_leaf+96);i>0;--i) {
-        Key k=disk_key(free_leaf+101+25*(i-1));
-        if(k.id<start || k.id>=end || k.type==198)continue;
-        if(k.type!=199)return IFS_FS_CORRUPT;
-        btrfs_leaf_remove(free_leaf,i-1);
+    uint32_t size;
+    uint8_t *info=tx_find(free_leaf,(Key){start,198,group->length},&size);
+    if(!info || size!=8)return IFS_FS_CORRUPT;
+    uint32_t flags=le32(info+4);
+    if(flags&~1u)return IFS_FS_UNSUPPORTED;
+    bool bitmaps=(flags&1u)!=0;
+    uint64_t bitmap_cursor=start;
+    for(unsigned i=0;i<le32(free_leaf+96);++i) {
+        uint8_t *slot=free_leaf+101+25*i;Key k=disk_key(slot);
+        if(k.id<start || k.id>=end)continue;
+        if(k.type==198) {
+            if(k.id!=start || k.offset!=group->length)return IFS_FS_CORRUPT;
+            continue;
+        }
+        if(k.type!=(bitmaps?200:199))return IFS_FS_CORRUPT;
+        if(bitmaps) {
+            uint64_t sectors=k.offset/tx->r->sector;
+            if(k.id!=bitmap_cursor || !k.offset || k.id%tx->r->sector ||
+               k.offset%tx->r->sector || k.offset>end-k.id ||
+               sectors>UINT32_MAX*UINT64_C(8) ||
+               le32(slot+21)!=(sectors+7u)/8u)return IFS_FS_CORRUPT;
+            memset(free_leaf+101+le32(slot+17),0,le32(slot+21));
+            bitmap_cursor=k.id+k.offset;
+        }
+    }
+    if(bitmaps && bitmap_cursor!=end)return IFS_FS_CORRUPT;
+    if(!bitmaps) {
+        for(unsigned i=le32(free_leaf+96);i>0;--i) {
+            Key k=disk_key(free_leaf+101+25*(i-1));
+            if(k.id>=start && k.id<end && k.type==199)btrfs_leaf_remove(free_leaf,i-1);
+        }
     }
     uint32_t runs=0;
     for(unsigned i=0;i<=le32(extents+96);++i) {
@@ -363,15 +421,18 @@ static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
         }
         if(next<cursor || length>end-next)return IFS_FS_CORRUPT;
         if(next>cursor) {
-            uint8_t *empty;
-            int rc=tx_insert(tx,TX_FREE,(Key){cursor,199,next-cursor},0,&empty);
+            int rc;
+            if(bitmaps)rc=tx_bitmap_free_run(tx,group,cursor,next-cursor);
+            else {
+                uint8_t *empty;
+                rc=tx_insert(tx,TX_FREE,(Key){cursor,199,next-cursor},0,&empty);
+            }
             if(rc!=IFS_FS_OK)return rc;
             ++runs;
         }
         cursor=next+length;
     }
-    uint32_t size;
-    uint8_t *info=tx_find(free_leaf,(Key){start,198,group->length},&size);
+    info=tx_find(free_leaf,(Key){start,198,group->length},&size);
     if(!info || size!=8)return IFS_FS_CORRUPT;
     infiltratr_store_le32(info,runs);
     return IFS_FS_OK;
