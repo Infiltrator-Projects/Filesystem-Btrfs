@@ -1602,7 +1602,9 @@ int btrfs_reader_set_xattr(BtrfsReader *r,const char *path,const char *key,
     if(f.inode.flags&((1u<<2)|(1u<<6)|(1u<<7)))return IFS_FS_ACCESS;
     uint32_t mode=f.inode.mode;
     if(property && ((mode&0170000u)!=0100000u && (mode&0170000u)!=0040000u))return IFS_FS_INVALID;
-    if(property && (f.inode.flags&3u))return IFS_FS_UNSUPPORTED;
+    /* NOCOW/NODATASUM files cannot acquire a compression codec, but they
+     * may explicitly disable compression or remove an inherited policy. */
+    if(property && (f.inode.flags&3u) && policy>0)return IFS_FS_UNSUPPORTED;
     if(access || def) {
         if((bytes && !data) || (def && (mode&0170000u)!=0040000u) ||
            (mode&0170000u)==0120000u)
