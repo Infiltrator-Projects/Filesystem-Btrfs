@@ -589,7 +589,15 @@ static int tx_create_name(BtrfsReader *r,const char *path,uint32_t type,const ch
         infiltratr_store_le64(v+16,target_bytes);infiltratr_store_le64(v+24,target_bytes);
         infiltratr_store_le32(v+52,child_mode);
         infiltratr_store_le64(v+72,1);
-        if(type!=IFS_FS_ENTRY_LINK)infiltratr_store_le64(v+64,dir.inode.flags&BTRFS_COMPRESSION_FLAGS);
+        /* Btrfs inherits compression and NOCOW policy from the parent.
+         * Regular NOCOW files are also NODATASUM; directories and symlinks
+         * carry only the inherited NODATACOW policy. */
+        uint64_t child_flags=dir.inode.flags&BTRFS_COMPRESSION_FLAGS;
+        if(dir.inode.flags&BTRFS_INODE_NODATACOW) {
+            child_flags|=BTRFS_INODE_NODATACOW;
+            if(type==IFS_FS_ENTRY_FILE)child_flags|=BTRFS_INODE_NODATASUM;
+        }
+        infiltratr_store_le64(v+64,child_flags);
         for(unsigned i=0;i<4;++i) {
             infiltratr_store_le64(v+112+12*i,tx.now/1000000000);
             infiltratr_store_le32(v+120+12*i,(uint32_t)(tx.now%1000000000));
@@ -1179,15 +1187,19 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     int rc=resolve(r,path,&f,&name,&length);
     if(rc!=IFS_FS_OK)return rc;
     if(f.subvolume_stub || f.tree.owner!=5)return IFS_FS_UNSUPPORTED;
+    uint64_t mutable_attributes=BTRFS_INODE_MUTABLE_ATTRIBUTES;
+    if((f.inode.mode&0170000u)==0040000u)
+        mutable_attributes|=BTRFS_INODE_NODATACOW;
     if(update->mask&IFS_FS_METADATA_ATTRIBUTES) {
         uint32_t current=(uint32_t)f.inode.flags;
         if(update->attributes&~BTRFS_INODE_FLAG_MASK)return IFS_FS_INVALID;
         if((update->attributes&BTRFS_INODE_DIRSYNC) &&
            (f.inode.mode&0170000u)!=0040000u)return IFS_FS_INVALID;
-        /* COW, checksum, compression, preallocation and internal root flags
-         * describe the existing layout.  They require their dedicated native
-         * operations and cannot safely be toggled as generic metadata. */
-        if((update->attributes^current)&~BTRFS_INODE_MUTABLE_ATTRIBUTES)
+        /* Data COW, checksum, compression, preallocation and internal root
+         * flags describe an existing file layout and require dedicated
+         * operations. A directory has no data extents, so its NODATACOW bit
+         * is a mutable inheritance policy for newly created children. */
+        if((update->attributes^current)&~mutable_attributes)
             return IFS_FS_UNSUPPORTED;
     }
     if((update->mask&~IFS_FS_METADATA_ATTRIBUTES) &&
@@ -1223,8 +1235,8 @@ int btrfs_reader_set_metadata(BtrfsReader *r,const char *path,const IfsFsMetadat
     if(update->mask&IFS_FS_METADATA_OWNER)infiltratr_store_le32(item+44,update->owner);
     if(update->mask&IFS_FS_METADATA_GROUP)infiltratr_store_le32(item+48,update->group);
     if(update->mask&IFS_FS_METADATA_ATTRIBUTES) {
-        uint64_t flags=le64(item+64)&~(uint64_t)BTRFS_INODE_MUTABLE_ATTRIBUTES;
-        flags|=update->attributes&BTRFS_INODE_MUTABLE_ATTRIBUTES;
+        uint64_t flags=le64(item+64)&~mutable_attributes;
+        flags|=update->attributes&mutable_attributes;
         infiltratr_store_le64(item+64,flags);
     }
     infiltratr_store_le64(item+8,tx.generation);infiltratr_store_le64(item+72,le64(item+72)+1);
