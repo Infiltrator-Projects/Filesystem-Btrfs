@@ -16,7 +16,7 @@ set(INFILTRATR_COMMON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(INFILTRATR_COMMON_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(infiltratr_common
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
-  GIT_TAG 04a9e7c4bcf73475e30c2197a182eae9902e897f)
+  GIT_TAG d46f5104c3fb6db685cd779d65eaccab7e17ea9b)
 FetchContent_Declare(btrfs_zstd
   GIT_REPOSITORY https://github.com/facebook/zstd.git
   GIT_TAG f8745da6ff1ad1e7bab384bd1f9d742439278e99

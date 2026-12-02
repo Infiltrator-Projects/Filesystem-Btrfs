@@ -504,7 +504,9 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
         (Key){chunk->logical,198,chunk->length},&size);
     if(!info || size!=8)return IFS_FS_CORRUPT;
     if(le32(info+4)&~1u)return IFS_FS_UNSUPPORTED;
-    uint64_t cursor=chunk->physical[0],end=cursor+chunk->length;
+    const Stripe *primary=mapping_member(chunk,tx->r->device);
+    if(!primary)return IFS_FS_CORRUPT;
+    uint64_t cursor=primary->physical,end=cursor+chunk->length;
     while(cursor<end) {
         IfsFsAllocationRangeV2 spans[16];uint32_t count;
         int rc=btrfs_reader_allocation(tx->r,cursor,spans,16,&count);
@@ -513,7 +515,7 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
         for(unsigned i=0;i<count;++i) {
             cursor=spans[i].physical_offset+spans[i].length;
             if(spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=bytes) {
-                *logical=chunk->logical+(spans[i].physical_offset-chunk->physical[0]);
+                *logical=chunk->logical+(spans[i].physical_offset-primary->physical);
                 return IFS_FS_OK;
             }
         }
@@ -524,6 +526,11 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
 static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool change_csum)
 {
     tx->r=r;
+    /* Multi-member publication must update every member-specific superblock
+     * only after all logical replicas are durable. Reads already use every
+     * authenticated member; decline mutation until that commit protocol is
+     * active rather than publishing a primary-only generation. */
+    if(r->expected_members!=1u)return IFS_FS_UNSUPPORTED;
     tx->file_capacity=r->node;
     bool block_groups=r->block_groups.logical!=0;
     tx->trees=block_groups?TX_COUNT:tx->snapshot?TX_BLOCK:
@@ -601,16 +608,16 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     int placement=IFS_FS_UNSUPPORTED;
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
-        uint64_t type=m->flags&~UINT64_C(32);
-        if((type!=4u && type!=5u) ||
-           m->stripes!=(unsigned)((m->flags&32u)?2u:1u) ||
-           m->logical<65536 || m->physical[0]<(UINT64_C(1)<<20))continue;
+        uint64_t type=m->flags&UINT64_C(7);
+        const Stripe *primary=mapping_member(m,r->device);
+        if((type!=4u && type!=5u) || !primary ||
+           m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
         bool contains=true;
         const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
         for(unsigned stripe=0;stripe<m->stripes;++stripe)
             for(unsigned j=0;j<2;++j)
-                if(m->physical[stripe]<mirrors[j]+65536 &&
-                   mirrors[j]<m->physical[stripe]+m->length)contains=false;
+                if(m->stripe[stripe].physical<mirrors[j]+65536 &&
+                   mirrors[j]<m->stripe[stripe].physical+m->length)contains=false;
         if(!contains)continue;
         uint64_t metadata=(tx->trees+tx->branch_reserved)*r->node;
         bool colocate=data_bytes && (tx->snapshot || type==5u);
@@ -645,10 +652,10 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     } else if(!tx->data_chunk) {
         placement=IFS_FS_UNSUPPORTED;
         for(size_t i=0;i<r->mappings;++i) {
-            const Mapping *m=&r->map[i];uint64_t type=m->flags&~UINT64_C(32);
-            if((type!=1u && type!=5u) ||
-               m->stripes!=(unsigned)((m->flags&32u)?2u:1u) ||
-               m->logical<65536 || m->physical[0]<(UINT64_C(1)<<20))continue;
+            const Mapping *m=&r->map[i];uint64_t type=m->flags&UINT64_C(7);
+            const Stripe *primary=mapping_member(m,r->device);
+            if((type!=1u && type!=5u) || !primary ||
+               m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
             placement=tx_find_free(tx,m,data_bytes,&tx->data_fresh);
             if(placement==IFS_FS_OK){tx->data_chunk=m;break;}
             if(placement!=IFS_FS_NO_SPACE)return placement;
@@ -905,12 +912,13 @@ static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes
                             uint64_t kind,const void *data)
 {
     unsigned written=0;
-    for(unsigned copy=0;copy<2;++copy) {
+    for(unsigned copy=0;;++copy) {
+        IfsFsHostRuntimeV2 *host;
         uint64_t physical;
-        int rc=physical_copy(tx->r,logical,bytes,kind,copy,&physical);
+        int rc=physical_copy(tx->r,logical,bytes,kind,copy,&host,&physical);
         if(rc==IFS_FS_NOT_FOUND)break;
         if(rc!=IFS_FS_OK)return rc;
-        rc=ifs_fs_host_write_bytes_v2(&tx->r->host,physical,data,bytes);
+        rc=ifs_fs_host_write_bytes_v2(host,physical,data,bytes);
         if(rc!=IFS_FS_OK)return rc;
         ++written;
     }
@@ -3007,13 +3015,14 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
         return IFS_FS_INVALID;
     if((r->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(r->host.capabilities&IFS_FS_HOST_EXCLUSIVE))return IFS_FS_ACCESS;
+    if(r->expected_members!=1u)return IFS_FS_UNSUPPORTED;
     if(bytes==r->device_bytes)return IFS_FS_OK;
     if(bytes<r->used || r->device_bytes!=r->total)return IFS_FS_UNSUPPORTED;
     const uint64_t mirrors[]={65536,UINT64_C(64)<<20,UINT64_C(256)<<30};
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
         for(unsigned j=0;j<m->stripes;++j)
-            if(m->physical[j]>bytes || m->length>bytes-m->physical[j])
+            if(m->stripe[j].physical>bytes || m->length>bytes-m->stripe[j].physical)
                 return IFS_FS_NO_SPACE;
     }
     BtrfsTransaction tx={0};
@@ -3024,14 +3033,16 @@ int btrfs_reader_resize(BtrfsReader *r,uint64_t bytes,uint32_t flags)
     const Mapping *system=NULL;
     for(size_t i=0;i<r->mappings;++i) {
         const Mapping *m=&r->map[i];
+        const Stripe *primary=mapping_member(m,r->device);
         if(tree.logical<m->logical || tree.logical-m->logical>=m->length)continue;
-        if(m->flags!=2 || m->stripes!=1 || m->logical<65536 ||
-           m->physical[0]<(UINT64_C(1)<<20))break;
+        if(m->flags!=2 || m->stripes!=1 || !primary || m->logical<65536 ||
+           primary->physical<(UINT64_C(1)<<20))break;
         system=m;
     }
     if(!system){rc=IFS_FS_UNSUPPORTED;goto done;}
     for(unsigned i=0;i<3;++i)
-        if(system->physical[0]<mirrors[i]+65536 && mirrors[i]<system->physical[0]+system->length)
+        if(system->stripe[0].physical<mirrors[i]+65536 &&
+           mirrors[i]<system->stripe[0].physical+system->length)
             {rc=IFS_FS_UNSUPPORTED;goto done;}
     uint32_t count,size;
     rc=load_node(r,tree,NULL,NULL,&tx.chunk_leaf,&count);

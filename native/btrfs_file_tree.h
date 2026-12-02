@@ -7,7 +7,9 @@ static int tx_child_space(BtrfsTransaction *tx,uint64_t bytes)
     uint64_t reserved=tx->fresh+
         (tx->trees+tx->branch_reserved)*tx->r->node+
         (tx->data_chunk==tx->chunk?tx->data_bytes:0u);
-    uint64_t base=tx->chunk->physical[0],logical=tx->chunk->logical;
+    const Stripe *primary=mapping_member(tx->chunk,tx->r->device);
+    if(!primary)return IFS_FS_CORRUPT;
+    uint64_t base=primary->physical,logical=tx->chunk->logical;
     uint64_t cursor=base,end=base+tx->chunk->length;
     while(cursor<end) {
         IfsFsAllocationRangeV2 ranges[16];uint32_t count;
