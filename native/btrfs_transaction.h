@@ -259,14 +259,18 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     if(rc!=IFS_FS_OK)return rc;
     tx->old[TX_ROOT]=r->roots; tx->old[TX_EXTENT]=extent.tree;
     tx->old[TX_FILE]=r->files; tx->old[TX_FREE]=r->free_space; tx->old[TX_CSUM]=r->checksums;
+    /* UUID trees are optional on valid volumes. Snapshot identity changes
+     * require one; block-group-tree transactions otherwise leave its slot
+     * inactive while still publishing the block-group participant. */
     if(tx->snapshot || block_groups) {
         Root uuid;
         rc=lookup_root(r,9,&uuid);
-        if(rc!=IFS_FS_OK)return rc;
-        tx->old[TX_UUID]=uuid.tree;
+        if(rc==IFS_FS_OK)tx->old[TX_UUID]=uuid.tree;
+        else if(tx->snapshot || rc!=IFS_FS_NOT_FOUND)return rc;
     }
     if(block_groups)tx->old[TX_BLOCK]=r->block_groups;
     for(unsigned i=0;i<tx->trees;++i) {
+        if(!tx->old[i].logical)continue;
         if(tx->old[i].level && (i!=TX_FILE || tx->old[i].level!=1 ||
            tx->snapshot || tx->compact_only))return IFS_FS_UNSUPPORTED;
         uint32_t n;
@@ -344,6 +348,7 @@ static int tx_move_roots(BtrfsTransaction *tx)
 {
     BtrfsReader *r=tx->r;
     for(unsigned i=0;i<tx->trees;++i) {
+        if(!tx->old[i].logical)continue;
         uint64_t at=tx->fresh+i*(uint64_t)r->node;
         Tree old=tx->old[i];
         uint32_t size;Key key;
@@ -535,6 +540,7 @@ static int tx_publish(BtrfsTransaction *tx)
         if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned i=0;i<tx->trees;++i) {
+        if(!tx->old[i].logical)continue;
         btrfs_block_digest(r->checksum_type,tx->leaf[i],r->node);
         rc=tx_write_logical(tx,le64(tx->leaf[i]+48),r->node,2,tx->leaf[i]);
         if(rc!=IFS_FS_OK)return rc;
