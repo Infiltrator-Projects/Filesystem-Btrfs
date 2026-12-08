@@ -434,6 +434,15 @@ static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t ki
     }
     return IFS_FS_CORRUPT;
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static const Stripe *mapping_member(const Mapping *mapping, uint64_t device)
+{
+    for (unsigned i = 0; i < mapping->stripes; ++i)
+        if (mapping->stripe[i].device == device)
+            return &mapping->stripe[i];
+    return NULL;
+}
+#endif
 static const Mapping *mapping_at(const BtrfsReader *r,uint64_t logical,uint32_t bytes)
 {
     for(size_t i=0;i<r->mappings;++i) {
@@ -1042,6 +1051,19 @@ static const uint8_t *metadata_identity(const uint8_t *super)
 {
     return (le64(super + 188) & (UINT64_C(1) << 10)) ? super + 571 : super + 32;
 }
+#ifndef IFS_BTRFS_FIRMWARE
+static bool mounted_super(const BtrfsReader *r, const uint8_t *super, uint64_t at)
+{
+    return !memcmp(super + 64, "_BHRfS_M", 8) && le64(super + 48) == at &&
+           le16(super + 196) == r->checksum_type && le64(super + 72) == r->generation &&
+           !(le64(super + 56) & ~UINT64_C(1)) &&
+           !memcmp(super + 32, r->fsid, 16) &&
+           !memcmp(metadata_identity(super), r->metadata_uuid, 16) &&
+           !memcmp(super + 267, r->device_uuid, 16) &&
+           !memcmp(super + 283, r->metadata_uuid, 16) &&
+           btrfs_digest_matches(r->checksum_type, super, super + 32, 4096 - 32);
+}
+#endif
 static bool mounted_member_super(const BtrfsReader *r, const Member *member,
                                  const uint8_t *super, uint64_t at)
 {
