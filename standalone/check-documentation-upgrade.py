@@ -6,7 +6,10 @@ import subprocess
 import sys
 import tempfile
 
-import build as fsbuild
+import json
+from types import SimpleNamespace
+_config = json.loads((Path(__file__).resolve().parent / 'config.json').read_text())
+fsbuild = SimpleNamespace(REPO=_config['repository'], NAME=_config['module'], PDF=Path(_config['pdf']), PACKAGE='infiltrator-' + _config['repository'].lower())
 
 if os.geteuid() != 0:
     raise SystemExit("Run this isolated dpkg integration test as root")

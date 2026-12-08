@@ -9,23 +9,26 @@ on:
 permissions:
   contents: read
 jobs:
+  source:
+    uses: ./.github/workflows/ci.yml
   qualify:
+    needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev btrfs-progs cpio busybox-static zlib1g-dev liblzo2-dev libzstd-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils cmake git jq pkg-config libssl-dev libsqlite3-dev dpkg-dev btrfs-progs cpio busybox-static zlib1g-dev liblzo2-dev libzstd-dev
       - name: Build and inspect portable DEB and source-first RUN
         run: |
           set -euo pipefail
-          python3 standalone/release.py release
+          bash standalone/release.sh release
           bootstrap="$(find dist -maxdepth 1 -type f -name '*.run' -print -quit)"
           test -s "$bootstrap"
           test "$(wc -c < "$bootstrap")" -lt 8192
           if grep -aF '__IFS_SOURCE_PAYLOAD_BELOW__' "$bootstrap"; then exit 1; fi
           grep -F "$GITHUB_SHA" "$bootstrap"
-          python3 standalone/check-package.py dist/*.deb --profile portable
+          bash standalone/check-package.sh dist/*.deb --profile portable
           test "$(find dist -maxdepth 1 -name '*.deb' | wc -l)" = 1
           test "$(find dist -maxdepth 1 -name '*.run' | wc -l)" = 1
           test "$(find dist -maxdepth 1 -name '*.ko' | wc -l)" = 0
@@ -41,7 +44,7 @@ jobs:
           bash "$run_file" --profile aggressive --build-only --output "$RUNNER_TEMP/native"
           deb_file="$(find "$RUNNER_TEMP/native" -maxdepth 1 -name '*.deb' -print -quit)"
           test -s "$deb_file"
-          python3 standalone/check-package.py "$deb_file" --profile aggressive
+          bash standalone/check-package.sh "$deb_file" --profile aggressive
           mkdir -p "$RUNNER_TEMP/native-root"
           dpkg-deb -x "$deb_file" "$RUNNER_TEMP/native-root"
           test "$(find "$RUNNER_TEMP/native-root" -type f | wc -l)" = 2
