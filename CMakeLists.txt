@@ -17,39 +17,7 @@ set(INFILTRATR_COMMON_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(infiltratr_common
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
   GIT_TAG d86d4861c71677421f9e2ce2eb9899d02f3164ed)
-FetchContent_Declare(btrfs_zstd
-  GIT_REPOSITORY https://github.com/facebook/zstd.git
-  GIT_TAG f8745da6ff1ad1e7bab384bd1f9d742439278e99
-  SOURCE_SUBDIR decoder-source-only)
-FetchContent_MakeAvailable(infiltratr_common btrfs_zstd)
-# The pinned decoder has an uninitialized blockProperties_t declaration
-# in ZSTD_decompressFrame. Initialize its output storage explicitly rather
-# than suppressing GCC's diagnostics in either the firmware or hosted build.
-# Apply the small source correction only to the fetched build dependency.
-set(BTRFS_ZSTD_DECODER "${btrfs_zstd_SOURCE_DIR}/lib/decompress/zstd_decompress.c")
-file(READ "${BTRFS_ZSTD_DECODER}" BTRFS_ZSTD_CODE)
-if(BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties;")
-  string(REPLACE "blockProperties_t blockProperties;"
-    "blockProperties_t blockProperties = {0};" BTRFS_ZSTD_CODE "${BTRFS_ZSTD_CODE}")
-  file(WRITE "${BTRFS_ZSTD_DECODER}" "${BTRFS_ZSTD_CODE}")
-elseif(NOT BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties =")
-  message(FATAL_ERROR "Pinned Zstandard decoder no longer matches the audited initialization fix")
-endif()
-# The encoded block length cannot exceed the Zstandard block limit.
-# Check it before the inlined raw copy as well as checking the input
-# remainder. This also bounds GCC's size analysis in freestanding builds.
-set(BTRFS_BLOCK_SIZE_CHECK "RETURN_ERROR_IF(cBlockSize > ZSTD_BLOCKSIZE_MAX, corruption_detected, \"\");")
-set(BTRFS_BLOCK_SIZE_ANCHOR "size_t const cBlockSize = ZSTD_getcBlockSize(ip, remainingSrcSize, &blockProperties);\n        if (ZSTD_isError(cBlockSize)) return cBlockSize;")
-string(FIND "${BTRFS_ZSTD_CODE}" "${BTRFS_BLOCK_SIZE_CHECK}" BTRFS_GUARD)
-if(BTRFS_GUARD EQUAL -1)
-  string(FIND "${BTRFS_ZSTD_CODE}" "${BTRFS_BLOCK_SIZE_ANCHOR}" BTRFS_ANCHOR)
-  if(BTRFS_ANCHOR EQUAL -1)
-    message(FATAL_ERROR "Missing pinned Zstandard block validation site")
-  endif()
-  string(REPLACE "${BTRFS_BLOCK_SIZE_ANCHOR}" "${BTRFS_BLOCK_SIZE_ANCHOR}\n        ${BTRFS_BLOCK_SIZE_CHECK}"
-    BTRFS_ZSTD_CODE "${BTRFS_ZSTD_CODE}")
-  file(WRITE "${BTRFS_ZSTD_DECODER}" "${BTRFS_ZSTD_CODE}")
-endif()
+FetchContent_MakeAvailable(infiltratr_common)
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
   "#define LD_VERSION \"${PROJECT_VERSION}\"\n")
@@ -59,27 +27,20 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
 set(BTRFS_FIRMWARE_ELF "${CMAKE_CURRENT_BINARY_DIR}/firmware/BTRFS.so")
 add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
   COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
-    "-DZSTD_SOURCE_DIR=${btrfs_zstd_SOURCE_DIR}"
     -B "${CMAKE_CURRENT_BINARY_DIR}/firmware" -DCMAKE_BUILD_TYPE=Release
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
   COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/firmware"
   DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c module/btrfs_v2_probe.c
-    "${BTRFS_ZSTD_DECODER}"
-    native/btrfs_leaf.h native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_blake2.h native/btrfs_checksum.c
+    native/btrfs_leaf.h native/btrfs_codec.h native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_reader.h native/btrfs_inflate.h native/btrfs_lzo.h native/btrfs_sha256.h native/btrfs_blake2.h native/btrfs_checksum.c
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)
 add_custom_target(btrfs-firmware DEPENDS "${BTRFS_FIRMWARE_ELF}")
 add_library(btrfs-driver SHARED native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
 add_dependencies(btrfs-driver btrfs-firmware)
-# Carry the full upstream licence in the distributed ELF itself so the
-# two-file installer contract remains identical for CMake and native RUN.
-set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS
-  "${BTRFS_FIRMWARE_ELF}" "${btrfs_zstd_SOURCE_DIR}/LICENSE")
+set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS "${BTRFS_FIRMWARE_ELF}")
 add_custom_command(TARGET btrfs-driver POST_BUILD
   COMMAND "${CMAKE_OBJCOPY}" --add-section ".infiltrator_boot=${BTRFS_FIRMWARE_ELF}"
     --set-section-flags .infiltrator_boot=readonly
-    --add-section ".infiltrator_license_zstd=${btrfs_zstd_SOURCE_DIR}/LICENSE"
-    --set-section-flags .infiltrator_license_zstd=readonly
     "$<TARGET_FILE:btrfs-driver>" VERBATIM)
 set_target_properties(btrfs-driver PROPERTIES
   PREFIX "" OUTPUT_NAME "BTRFS" SUFFIX ".so"
@@ -91,7 +52,6 @@ target_link_options(btrfs-driver PRIVATE
   -Wl,-z,defs -Wl,--gc-sections
   "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/module/v2-only.map")
 target_include_directories(btrfs-driver PRIVATE
-  "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
   "${CMAKE_CURRENT_SOURCE_DIR}/native"
   "${infiltratr_common_SOURCE_DIR}/include")
 target_include_directories(btrfs-driver PRIVATE "${BTRFS_LZO_INCLUDE}")
@@ -150,7 +110,6 @@ if(BUILD_TESTING)
     tests/test_btrfs_duplicate_directory.c
     native/btrfs_checksum.c native/btrfs_zstd.c)
   target_include_directories(btrfs-duplicate-directory-test PRIVATE
-    "${btrfs_zstd_SOURCE_DIR}/build/single_file_libs" "${btrfs_zstd_SOURCE_DIR}/lib"
     "${CMAKE_CURRENT_SOURCE_DIR}/native"
     "${infiltratr_common_SOURCE_DIR}/include")
   target_include_directories(btrfs-duplicate-directory-test PRIVATE "${BTRFS_LZO_INCLUDE}")

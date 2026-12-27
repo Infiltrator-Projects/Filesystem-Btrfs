@@ -7,8 +7,7 @@
 #include <string.h>
 #include "btrfs_inflate.h"
 #include "btrfs_lzo.h"
-#define ZSTD_STATIC_LINKING_ONLY
-#include <zstd.h>
+#include "btrfs_codec.h"
 
 #define le16 infiltratr_load_le16
 #define le32 infiltratr_load_le32
@@ -1714,27 +1713,12 @@ typedef struct {
 static int read_zstd_extent(BtrfsReader *r, const uint8_t *input, size_t bytes,
                             uint8_t *plain, size_t ram, bool regular)
 {
-    ZSTD_FrameHeader header;
-    if (ZSTD_getFrameHeader(&header, input, bytes) != 0 || header.frameType != ZSTD_frame ||
-        header.dictID || header.windowSize > 128u * 1024u ||
-        (header.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN && header.frameContentSize != ram))
-        return IFS_FS_CORRUPT;
-    size_t frame = ZSTD_findFrameCompressedSize(input, bytes);
-    if (ZSTD_isError(frame) || frame > bytes ||
-        (regular ? bytes-frame >= r->sector : bytes != frame))
-        return IFS_FS_CORRUPT;
-    size_t workspace_bytes = ZSTD_estimateDCtxSize();
-    void *workspace = allocate(r, workspace_bytes);
+    void *workspace = allocate(r, bt_zstd_space());
     if (!workspace)
         return IFS_FS_NO_MEMORY;
-    ZSTD_DCtx *decoder = ZSTD_initStaticDCtx(workspace, workspace_bytes);
-    int rc = IFS_FS_NO_MEMORY;
-    if (decoder) {
-        size_t produced = ZSTD_decompressDCtx(decoder, plain, ram, input, frame);
-        rc = produced == ram ? IFS_FS_OK : IFS_FS_CORRUPT;
-    }
+    bool valid = bt_zstd_decode(input, bytes, plain, ram, regular ? r->sector : 1, workspace);
     release(r, workspace);
-    return rc;
+    return valid ? IFS_FS_OK : IFS_FS_CORRUPT;
 }
 static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
 {

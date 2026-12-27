@@ -7,6 +7,7 @@
 #define IFS_BTRFS_ENCODE_H
 #include <zlib.h>
 #include <lzo/lzo1x.h>
+#include <zstd.h>
 #include <zstd_errors.h>
 
 static int btrfs_encode_lzo(BtrfsReader *r,const uint8_t *plain,uint32_t bytes,
