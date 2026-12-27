@@ -13,6 +13,10 @@
 - Treat any discovered incompatibility as a defect, even after a stable release. Keep implementation completion, original-system interoperability and release status distinct; explicitly record unverified scope and do not claim full compatibility before it is demonstrated.
 
 
+## Single driver in 1.0.22
+
+Linux and Boot load the same self-contained Common V2 ELF. The host supplies memory and disk I/O. A read-only host cannot issue writes. The module contains native zlib, LZO1X and Zstandard readers and writers. It uses the Infiltrator Libraries headers during compilation and has no shared library imports. The media tests use btrfs-progs as an independent verifier.
+
 ## 1. Purpose and format scope
 
 Btrfs, with native copy-on-write tree structures. This repository owns the format-specific implementation of `BTRFS.so` for InfiltratorOS.

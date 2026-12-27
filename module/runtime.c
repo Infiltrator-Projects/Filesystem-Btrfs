@@ -58,3 +58,17 @@ void *memmove(void *destination, const void *source, size_t bytes)
     }
     return destination;
 }
+
+char *strchr(const char *s, int value)
+{
+    do {
+        if ((unsigned char)*s == (unsigned char)value) return (char *)s;
+    } while (*s++);
+    return NULL;
+}
+
+int strcmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) { ++a; ++b; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}

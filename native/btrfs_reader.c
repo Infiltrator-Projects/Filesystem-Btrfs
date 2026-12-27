@@ -433,7 +433,6 @@ static int physical_copy(BtrfsReader *r, uint64_t at, uint32_t size, uint64_t ki
     }
     return IFS_FS_CORRUPT;
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static const Stripe *mapping_member(const Mapping *mapping, uint64_t device)
 {
     for (unsigned i = 0; i < mapping->stripes; ++i)
@@ -441,7 +440,6 @@ static const Stripe *mapping_member(const Mapping *mapping, uint64_t device)
             return &mapping->stripe[i];
     return NULL;
 }
-#endif
 static const Mapping *mapping_at(const BtrfsReader *r,uint64_t logical,uint32_t bytes)
 {
     for(size_t i=0;i<r->mappings;++i) {
@@ -1060,7 +1058,6 @@ static const uint8_t *metadata_identity(const uint8_t *super)
 {
     return (le64(super + 188) & (UINT64_C(1) << 10)) ? super + 571 : super + 32;
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static bool mounted_super(const BtrfsReader *r, const uint8_t *super, uint64_t at)
 {
     return !memcmp(super + 64, "_BHRfS_M", 8) && le64(super + 48) == at &&
@@ -1072,7 +1069,6 @@ static bool mounted_super(const BtrfsReader *r, const uint8_t *super, uint64_t a
            !memcmp(super + 283, r->metadata_uuid, 16) &&
            btrfs_digest_matches(r->checksum_type, super, super + 32, 4096 - 32);
 }
-#endif
 static bool mounted_member_super(const BtrfsReader *r, const Member *member,
                                  const uint8_t *super, uint64_t at)
 {
@@ -2638,7 +2634,6 @@ int btrfs_reader_info(BtrfsReader *r,IfsFsVolumeInfoV2 *out)
         .max_name_bytes=255u,.block_bytes=r->sector,.total_bytes=r->total,
         .free_bytes=r->used<=r->total?r->total-r->used:0u};
     if(r->used>r->total)return IFS_FS_CORRUPT;
-#ifndef IFS_BTRFS_FIRMWARE
     /* bytes_used counts tree and file extents. Subtracting it alone also
      * advertises reserved mirror stripes and unused system/metadata space.
      * On a single member return exactly the bytes available to the host
@@ -2661,7 +2656,6 @@ int btrfs_reader_info(BtrfsReader *r,IfsFsVolumeInfoV2 *out)
         if(available>r->total)return IFS_FS_CORRUPT;
         out->free_bytes=available;
     }
-#endif
     return IFS_FS_OK;
 }
 typedef struct {uint32_t skip;IfsFsSnapshotV2 *out;} SnapshotSearch;
@@ -2716,6 +2710,4 @@ bool btrfs_reader_same_device(const BtrfsReader *a,const BtrfsReader *b)
      * therefore still collide with an existing writer for the same volume. */
     return !memcmp(a->fsid,b->fsid,16);
 }
-#ifndef IFS_BTRFS_FIRMWARE
 #include "btrfs_transaction.h"
-#endif

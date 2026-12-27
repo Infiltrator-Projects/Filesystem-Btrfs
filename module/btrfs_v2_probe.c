@@ -16,13 +16,11 @@ __attribute__((used, retain, section(".ifsmeta"))) static const char ifs_btrfs_v
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#ifndef IFS_BTRFS_FIRMWARE
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static uint64_t le64(const uint8_t *p) { return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32); }
-#endif
 static int inspect(const IfsFsHostRuntimeV2 *h, uint32_t *variant, IfsFsVolumeInfoV2 *volume)
 {
     if(!variant || !ifs_fs_host_v2_valid(h))return IFS_FS_INVALID;
@@ -46,11 +44,9 @@ typedef struct {
     BtrfsReader *reader;
     IfsFsHostRuntimeV2 host;
     struct OpenHandle *handles;
-#ifndef IFS_BTRFS_FIRMWARE
     BtrfsPlan *plan;
     uintptr_t plan_token;
     bool plan_busy,plan_retired;
-#endif
 } Mount;
 typedef struct OpenHandle {
     uintptr_t token;
@@ -143,15 +139,11 @@ static int unmount_volume(void *handle)
         return rc;
     }
     BtrfsReader *reader = m->reader;
-#ifndef IFS_BTRFS_FIRMWARE
     BtrfsPlan *plan=m->plan;
     IfsFsHostRuntimeV2 host=m->host;
-#endif
     *m = (Mount){0};
     unlock_mounts();
-#ifndef IFS_BTRFS_FIRMWARE
     if(plan)host.release(host.context,plan);
-#endif
     btrfs_reader_close(reader);
     return IFS_FS_OK;
 }
@@ -257,19 +249,15 @@ static int allocate_open(Mount *m,const char *path,uint32_t flags,uint32_t direc
     state->next=m->handles;m->handles=state;*out=(void *)state->token;
     unlock_mounts();return IFS_FS_OK;
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static int open_mutating(void *,const char *,uint32_t,void **);
-#endif
 static int open_file(void *volume,const char *path,uint32_t flags,void **out)
 {
     if(!out || !ifs_fs_open_flags_valid(flags))return IFS_FS_INVALID;
     *out=NULL;
     uint32_t allowed=IFS_FS_OPEN_READ|IFS_FS_OPEN_NOFOLLOW;
-#ifndef IFS_BTRFS_FIRMWARE
     if(flags&(IFS_FS_OPEN_CREATE|IFS_FS_OPEN_TRUNCATE))
         return open_mutating(volume,path,flags,out);
     allowed|=IFS_FS_OPEN_WRITE;
-#endif
     if(flags&~allowed)return IFS_FS_UNSUPPORTED;
     Mount *m=acquire(volume);if(!m)return IFS_FS_INVALID;
     if((flags&IFS_FS_OPEN_WRITE) && ((m->host.capabilities&IFS_FS_HOST_READ_ONLY) ||
@@ -349,21 +337,15 @@ static int sync_open_file(void *volume,void *file,uint32_t flags)
     }
     return finish_open(m,state,rc);
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static int pwrite_file(void *,void *,uint64_t,const void *,uint32_t,uint32_t *);
 static int resize_file(void *,void *,uint64_t);
-#endif
 static const IfsFsHandlesV2 handle_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(handle_ops),IFS_FS_GROUP_HANDLES,0u,
              IFS_FS_HANDLE_OPEN|IFS_FS_HANDLE_READ|IFS_FS_HANDLE_DIR|IFS_FS_HANDLE_SYNC
-#ifndef IFS_BTRFS_FIRMWARE
              |IFS_FS_HANDLE_WRITE|IFS_FS_HANDLE_RESIZE
-#endif
     },
     .sync=sync_open_file,
-#ifndef IFS_BTRFS_FIRMWARE
     .pwrite=pwrite_file,.resize=resize_file,
-#endif
     .open=open_file,.close=close_file,.pread=pread_file,
     .open_dir=open_directory,.next_dir=next_directory,.close_dir=close_directory
 };
@@ -392,27 +374,20 @@ static int get_acl(void *handle,const char *path,void *data,uint32_t capacity,ui
     return m?finished(m,btrfs_reader_get_acl(m->reader,path,data,capacity,bytes)):
         IFS_FS_INVALID;
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static int set_metadata(void *,const char *,const IfsFsMetadataV2 *);
 static int set_xattr(void *,const char *,const char *,const void *,uint32_t,uint32_t);
 static int set_acl(void *,const char *,const void *,uint32_t);
 static int create_hardlink(void *,const char *,const char *);
 static int create_symlink(void *,const char *,const char *);
-#endif
 static const IfsFsMetadataOpsV2 metadata_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(metadata_ops),IFS_FS_GROUP_METADATA,0u,
              IFS_FS_META_GET_TIMES|IFS_FS_META_GET_MODE|IFS_FS_META_READLINK|
              IFS_FS_META_GET_XATTR|IFS_FS_META_GET_ACL
-#ifndef IFS_BTRFS_FIRMWARE
              |IFS_FS_META_SYMLINK|IFS_FS_META_HARDLINK|IFS_FS_META_SET_XATTR|IFS_FS_META_SET_ACL|IFS_FS_META_SET_TIMES|IFS_FS_META_SET_MODE
-#endif
     },
-#ifndef IFS_BTRFS_FIRMWARE
     .set_xattr=set_xattr,.set_acl=set_acl,.symlink=create_symlink,.hardlink=create_hardlink,.set=set_metadata,
-#endif
     .get=get_metadata,.readlink=read_link,.get_xattr=get_xattr,.get_acl=get_acl
 };
-#ifndef IFS_BTRFS_FIRMWARE
 /* Single-device mixed-block-group native formatter. All addresses are
  * partition-relative, with independent physical and logical extent records.
  * Disk layout follows Btrfs's packed tree structures; the existing CRC32C
@@ -699,19 +674,14 @@ static const IfsFsFormatProfileOpsV2 format_profile_ops={
         IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
     .get_default=format_profile
 };
-#endif
 static int mount_volume(const IfsFsHostRuntimeV2 *h,void **handle,IfsFsVolumeInfoV2 *info)
 {
-#ifndef IFS_BTRFS_FIRMWARE
     if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire)) {
         if(handle)*handle=NULL;
         return IFS_FS_BUSY;
     }
-#endif
     int rc=mount_volume_impl(h,handle,info);
-#ifndef IFS_BTRFS_FIRMWARE
     atomic_flag_clear_explicit(&format_gate,memory_order_release);
-#endif
     return rc;
 }
 
@@ -745,7 +715,6 @@ static int check_volume(void *handle,uint32_t flags,uint64_t *errors)
     if(verification)btrfs_reader_close(verification);
     return finished(m,rc);
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static int resize_volume(void *,uint64_t,uint32_t);
 static int trim_volume(void *handle,uint64_t offset,uint64_t length)
 {
@@ -754,7 +723,6 @@ static int trim_volume(void *handle,uint64_t offset,uint64_t length)
     if(!m)return rc;
     return finish_mutation(m,btrfs_reader_trim(m->reader,offset,length));
 }
-#endif
 static int scrub_volume(void *handle,uint32_t flags,uint64_t *errors)
 {
     if(!errors || flags)return IFS_FS_INVALID;
@@ -774,38 +742,27 @@ static const IfsFsVolumeOpsV2 volume_ops = {
                IFS_FS_VOLUME_QUERY | IFS_FS_VOLUME_LABEL_GET | IFS_FS_VOLUME_LABEL_SET |
                IFS_FS_VOLUME_SYNC |
                IFS_FS_VOLUME_CHECK | IFS_FS_VOLUME_SCRUB | IFS_FS_VOLUME_REPAIR
-#ifndef IFS_BTRFS_FIRMWARE
                | IFS_FS_VOLUME_RESIZE | IFS_FS_VOLUME_TRIM | IFS_FS_VOLUME_FORMAT
-#endif
     },
     .query = query_volume, .label=volume_label,.set_label=set_volume_label,
     .sync=sync_volume,.check=check_volume,.scrub=scrub_volume,.repair=repair_volume
-#ifndef IFS_BTRFS_FIRMWARE
     ,.resize = resize_volume, .trim = trim_volume, .format = format_volume
-#endif
 };
 static int list_snapshot(void *handle,uint32_t index,IfsFsSnapshotV2 *out)
 {
     Mount *m=acquire(handle);
     return m?finished(m,btrfs_reader_snapshot(m->reader,index,out)):IFS_FS_INVALID;
 }
-#ifndef IFS_BTRFS_FIRMWARE
 static int revert_snapshot(void *,uint64_t,uint32_t);
 static int delete_snapshot(void *,uint64_t);
 static int create_snapshot(void *,const char *,uint64_t *);
-#endif
 static const IfsFsSnapshotOpsV2 snapshot_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(snapshot_ops),IFS_FS_GROUP_SNAPSHOTS,0u,
         IFS_FS_SNAPSHOT_LIST
-#ifndef IFS_BTRFS_FIRMWARE
         |IFS_FS_SNAPSHOT_CREATE|IFS_FS_SNAPSHOT_DELETE|IFS_FS_SNAPSHOT_REVERT
-#endif
     },.list=list_snapshot,
-#ifndef IFS_BTRFS_FIRMWARE
     .create=create_snapshot,.remove=delete_snapshot,.revert=revert_snapshot,
-#endif
 };
-#ifndef IFS_BTRFS_FIRMWARE
 static int allocation_map(void *handle,uint64_t first,IfsFsAllocationRangeV2 *out,
                           uint32_t capacity,uint32_t *written)
 {
@@ -896,8 +853,6 @@ static const IfsFsDefragOpsV2 defrag_ops={
     .map=map_file,.plan=plan_file,.execute=execute_plan,.verify=verify_plan,
     .recover=repair_volume,.release_plan=release_plan
 };
-#endif
-#ifndef IFS_BTRFS_FIRMWARE
 static Mount *begin_tree_change(void *volume,int *rc)
 {
     if(atomic_flag_test_and_set_explicit(&format_gate,memory_order_acquire)) {
@@ -1100,14 +1055,11 @@ static int truncate_file(void *volume,const char *path,uint64_t size)
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_change_data(m->reader,path,size,NULL,0,true)) : rc;
 }
-#endif
 static const IfsFsCoreOpsV2 core = {
     .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2), IFS_FS_GROUP_CORE, 0u,
                IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT | IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
                    IFS_FS_CORE_READ
-#ifndef IFS_BTRFS_FIRMWARE
                    | IFS_FS_CORE_CREATE | IFS_FS_CORE_RENAME | IFS_FS_CORE_REMOVE | IFS_FS_CORE_WRITE | IFS_FS_CORE_TRUNCATE
-#endif
     },
     .probe = probe,
     .mount = mount_volume,
@@ -1115,9 +1067,7 @@ static const IfsFsCoreOpsV2 core = {
     .stat = stat_file,
     .directory_entry = list_directory,
     .read = read_file,
-#ifndef IFS_BTRFS_FIRMWARE
     .create = create_entry, .rename = rename_entry, .remove = remove_entry, .write = write_file, .truncate = truncate_file,
-#endif
 };
 static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
 {
@@ -1131,31 +1081,23 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
         return &volume_ops.header;
     if (group == IFS_FS_GROUP_METADATA) return &metadata_ops.header;
     if(group==IFS_FS_GROUP_SNAPSHOTS)return &snapshot_ops.header;
-#ifndef IFS_BTRFS_FIRMWARE
     if(group==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
     if(group==IFS_FS_GROUP_DEFRAG)return &defrag_ops.header;
     if(group==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
-#endif
     return NULL;
 }
 static const IfsFsModuleApiV2 api = {
     .abi_version = IFS_FS_COMMON_ABI_V2,
     .structure_bytes = sizeof(IfsFsModuleApiV2),
     .format_id = "btrfs",
-#ifdef IFS_BTRFS_FIRMWARE
-    .runtime_profiles = IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE,
-#else
-    .runtime_profiles = IFS_FS_PROFILE_HOSTED,
-#endif
+    .runtime_profiles = (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE),
     .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE) | IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_METADATA) |
                   IFS_FS_GROUP_BIT(IFS_FS_GROUP_SNAPSHOTS)
-#ifndef IFS_BTRFS_FIRMWARE
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
-#endif
                   ,
     .query_group = query};
 __attribute__((visibility("default"))) const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void)

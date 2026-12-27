@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Exercise the installed carrier and the exact ELF bytes extracted from it.
+# Read through the same standalone ELF that Boot receives.
 set -euo pipefail
 check=$(realpath "${1:?V2 test executable}")
 module=$(realpath "${2:?BTRFS.so}")
-firmware=$(realpath "${3:?freestanding build}")
+validation=$(realpath "$(dirname "$0")/check-single-driver.sh")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -27,13 +27,7 @@ for ((i=0;i<512;i++)); do printf '%d\n' "$i" > "source/many/file-$i"; done
 truncate -s 192M clean.img
 mkfs.btrfs -q -f -s 4096 -n 16384 -m dup -d single --csum crc32c --rootdir source clean.img
 btrfs check --readonly clean.img >/dev/null
-objcopy --dump-section .infiltrator_boot=embedded.so "$module" carrier-copy.so
-cmp embedded.so "$firmware"
-if [[ -n $(nm -D --undefined-only embedded.so) ]] || readelf -dW embedded.so | grep -F '(NEEDED)' >/dev/null; then
-    echo 'Freestanding Btrfs ELF imports a hosted symbol or library' >&2; exit 1
-fi
-readelf -rW embedded.so > relocations
-if grep 'R_X86_64_' relocations | grep -v 'R_X86_64_RELATIVE' >/dev/null; then exit 1; fi
+bash "$validation" "$module"
 cp --sparse=always --reflink=auto clean.img bad-tree.img
 cp --sparse=always --reflink=auto clean.img single-bad-tree.img
 cp --sparse=always --reflink=auto clean.img bad-data.img
@@ -68,11 +62,9 @@ with open('bad-data.img','r+b') as f, mmap.mmap(f.fileno(),0) as disk:
     disk[i+4079] ^= 1  # A one-byte read at offset zero must catch this.
 PY
 sha256sum clean.img bad-tree.img single-bad-tree.img bad-data.img > images.sha256
-for elf in "$module" "$PWD/embedded.so"; do
-    "$check" "$elf" clean.img source 512 clean
-    "$check" "$elf" clean.img source 4096 clean
-    "$check" "$elf" bad-tree.img source 4096 bad-tree
-    "$check" "$elf" single-bad-tree.img source 4096 single-bad-tree
-    "$check" "$elf" bad-data.img source 512 bad-data
-done
+"$check" "$module" clean.img source 512 clean
+"$check" "$module" clean.img source 4096 clean
+"$check" "$module" bad-tree.img source 4096 bad-tree
+"$check" "$module" single-bad-tree.img source 4096 single-bad-tree
+"$check" "$module" bad-data.img source 512 bad-data
 sha256sum -c images.sha256

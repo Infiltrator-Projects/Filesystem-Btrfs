@@ -78,13 +78,7 @@ readelf -h "$so" | grep -F 'Advanced Micro Devices X86-64' >/dev/null || {
 nm -D --defined-only "$so" | awk -v symbol="$abi" '$NF == symbol { found=1 } END { exit !found }' || {
   echo "Required native Common ABI missing: $abi" >&2; exit 1;
 }
-while IFS= read -r needed; do
-  [[ -n "$needed" ]] || continue
-  case "$needed" in
-    libc.so.6|libpthread.so.0|libm.so.6|ld-linux-x86-64.so.2|libcrypto.so.3|libsqlite3.so.0|libstdc++.so.6|libgcc_s.so.1) ;;
-    *) echo "Unexpected filesystem runtime dependency: $needed" >&2; exit 1 ;;
-  esac
-done < <(readelf -d "$so" | sed -nE 's/.*\(NEEDED\).*Shared library: \[([^]]+)\].*/\1/p')
+bash "$root/tests/check-single-driver.sh" "$so"
 [[ "$(dpkg-deb -f "$package" X-Infiltrator-Resource-SHA256)" == "$(sha256sum "$so" | cut -d' ' -f1)" &&
    "$(dpkg-deb -f "$package" X-Infiltrator-PDF-SHA256)" == "$(sha256sum "$pdf" | cut -d' ' -f1)" ]] || {
   echo 'Package SO or manual checksum mismatch' >&2; exit 1;

@@ -2,9 +2,9 @@
 
 ## Current production architecture
 
-The independent `BTRFS.so` is the canonical installed filesystem provider. The current native hosted descriptor exposes CORE create, rename, remove, write and truncate in addition to read operations; writable handles, metadata and link changes, xattrs/ACLs, volume maintenance (format, resize, trim, check, scrub and repair), snapshot management, allocation maps and DEFRAG map/plan/execute/verify/recover are present. The freestanding descriptor excludes hosted mutation and relocation; it includes read handles, read metadata and snapshot listing. These are source-level operation declarations, not proof that all Btrfs features or media profiles are supported. The actual native engine, per-operation refusal paths and independent qualification govern supported scope. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+BTRFS.so is one self-contained image for Boot and the running system. Its operations use the Common V2 services supplied by the host. Both hosts use the same code. The driver enforces read-only access when the host supplies read-only storage.
 
-The hosted and freestanding profiles are qualified separately. Only the shared object and its technical PDF are installed by the filesystem package; the native RUN downloads its exact source revision. No separate per-format kernel or EFI driver or FUSE substitute is a production delivery path. See the [current README](../../../README.md) and [migration evidence](../../../MIGRATION_STATUS.md) for exact scope and qualification. The inherited design and source-ownership record below is historical where it describes older source layouts, implementation status or adapters; it remains valuable for format semantics and attribution.
+The historical Linux reference tree excludes the compression sources and header as of 1.0.22. The previous reference is available in this repository at v1.0.21. The native compression code lives under native/ outside that tree.
 
 ## Historical design and source record
 

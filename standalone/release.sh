@@ -25,35 +25,19 @@ check_tools() {
     command -v "$cmd" >/dev/null 2>&1 || { echo "Missing tool $cmd" >&2; missing=1; }
   done
   if [[ -f /var/lib/dpkg/status ]]; then
-    for cmd in build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev; do
+    for cmd in build-essential binutils cmake git pkg-config dpkg-dev; do
       [[ $(dpkg-query -W -f='${Status}' "$cmd" 2>/dev/null || true) == 'install ok installed' ]] || { echo "Missing package $cmd" >&2; missing=1; }
     done
   else
     # Builds in a compiler sysroot have no Debian status file.
-    pkg-config --exists openssl sqlite3 || missing=1
+    :
   fi
   if ((missing)); then
     [[ $1 == install ]] || { echo 'Missing native BTRFS build prerequisites' >&2; exit 1; }
-    if ((EUID != 0)); then sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev;
-    else apt-get update; apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev; fi
+    if ((EUID != 0)); then sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config dpkg-dev;
+    else apt-get update; apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config dpkg-dev; fi
   fi
 }
-runtime_deps() {
-  local so=$1 lib result=libc6
-  local seen=' '
-  while IFS= read -r lib; do
-    case $lib in
-      libc.so.6|libpthread.so.0|libm.so.6|ld-linux-x86-64.so.2) ;;
-      libcrypto.so.3) if [[ $seen != *" crypto "* ]]; then result="$result, libssl3t64 | libssl3";seen="$seen crypto ";fi;;
-      libsqlite3.so.0) if [[ $seen != *" sqlite "* ]]; then result="$result, libsqlite3-0";seen="$seen sqlite ";fi;;
-      libstdc++.so.6) if [[ $seen != *" stdcpp "* ]]; then result="$result, libstdc++6";seen="$seen stdcpp ";fi;;
-      libgcc_s.so.1) if [[ $seen != *" gcc "* ]]; then result="$result, libgcc-s1";seen="$seen gcc ";fi;;
-      *) echo "Unexpected BTRFS runtime library: $lib" >&2; return 1;;
-    esac
-  done < <(readelf -d "$so" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
-  printf '%s\n' "$result"
-}
-
 build_deb() {
   local profile=$1 destination=$2
   local stage="$work/package-root"
@@ -77,7 +61,6 @@ build_deb() {
     printf 'Package: %s\nVersion: %s\nArchitecture: amd64\n' "$package" "$deb_version"
     printf 'Section: admin\nPriority: optional\n'
     printf 'Maintainer: Infiltrator Projects <noreply@infiltrator-projects.invalid>\n'
-    printf 'Depends: %s\n' "$(runtime_deps "$so")"
     printf 'X-Infiltrator-Source-Revision: %s\n' "$source_hash"
     printf 'X-Infiltrator-Native-Profile: %s\n' "$profile"
     printf 'X-Infiltrator-LTO: %s\n' "$lto"
