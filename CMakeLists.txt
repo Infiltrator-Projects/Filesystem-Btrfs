@@ -18,6 +18,8 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
 # One self-contained ELF. Both consumers use the same descriptor and code.
 add_library(btrfs-driver SHARED native/btrfs_compress.c native/btrfs_zstd.c
   native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c module/runtime.c)
+# Keep compiler-emitted memory calls resolvable after LTO.
+set_source_files_properties(module/runtime.c PROPERTIES COMPILE_OPTIONS "-fno-lto")
 set_target_properties(btrfs-driver PROPERTIES
   NO_SONAME TRUE PREFIX "" OUTPUT_NAME "BTRFS" SUFFIX ".so"
   C_VISIBILITY_PRESET hidden)
@@ -27,6 +29,7 @@ target_compile_options(btrfs-driver PRIVATE
   -mno-red-zone -fcf-protection=none -mgeneral-regs-only -fno-tree-loop-distribute-patterns
   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -ffunction-sections -fdata-sections)
 target_link_options(btrfs-driver PRIVATE
+  -ffreestanding -fno-builtin -mno-red-zone -mgeneral-regs-only -fcf-protection=none -fno-stack-protector -fno-tree-loop-distribute-patterns
   -nostdlib -Wl,-z,nopack-relative-relocs,-z,max-page-size=4096,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,--gc-sections
   "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/module/v2-only.map")
 target_include_directories(btrfs-driver PRIVATE

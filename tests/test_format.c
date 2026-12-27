@@ -210,6 +210,7 @@ int main(int argc,char **argv)
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK && mount);
     CHECK(vol->label(mount,label,sizeof(label),&label_bytes)==IFS_FS_OK &&
           !strcmp(label,"WritableBTRFS"));
+    CHECK(core->write(mount,"/renamed",0,payload,1)==IFS_FS_ACCESS);
     CHECK(core->stat(mount,"/renamed",&entry)==IFS_FS_OK && entry.size_bytes==4096);
     CHECK(core->read(mount,"/renamed",0,got,4096)==IFS_FS_OK && !memcmp(payload,got,4096));
     CHECK(core->stat(mount,"/sparse",&entry)==IFS_FS_OK && entry.size_bytes==1048584);

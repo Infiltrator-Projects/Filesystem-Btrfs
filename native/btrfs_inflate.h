@@ -35,9 +35,11 @@ static bool inflate_tree(InflateTree *tree, const uint8_t *length, unsigned n,
 {
     unsigned next[16] = {0}, used = 0;
     int space = 1;
+    if (n > 288) return false;
     memset(tree->count, 0, sizeof(tree->count));
     for (unsigned i = 0; i < n; ++i)
         if (length[i]) {
+            if (length[i] > 15) return false;
             ++tree->count[length[i]];
             ++used;
         }
