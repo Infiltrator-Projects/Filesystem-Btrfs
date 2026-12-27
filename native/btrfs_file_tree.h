@@ -37,7 +37,7 @@ static int tx_child_refs(BtrfsTransaction *tx)
         uint8_t *slot=tx->old_index+101+33*i;
         Tree child={le64(slot+17),le64(slot+25),tx->old[TX_FILE].owner,0};
         Key first=disk_key(slot);bool freed;
-        const Mapping *old_group=tx_mapping(tx->r,child.logical,tx->r->node,2u);
+        const Mapping *old_group=tx_mapping(tx->r,child.logical,tx->r->node,4u);
         if(!old_group)return IFS_FS_UNSUPPORTED;
         int rc=tx_drop_metadata_item(tx,child,&first,tx->old[TX_FILE].owner,
                                      tx->old[TX_FILE].logical,&freed);

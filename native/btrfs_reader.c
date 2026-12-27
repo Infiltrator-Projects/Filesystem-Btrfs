@@ -678,8 +678,8 @@ static int load_node(BtrfsReader *r, Tree t, const Key *first,
 }
 /* floor selects the last key <= high (checksum items cover ranges); otherwise
  * visit every record in the closed interval [low, high], in disk-key order. */
-static int walk(BtrfsReader *r, Tree t, const Key *first, const Key *limit, Key low, Key high,
-                bool floor, Visitor visit, void *context)
+static int walk_located(BtrfsReader *r, Tree t, const Key *first, const Key *limit, Key low, Key high,
+                bool floor, Visitor visit, void *context, uint64_t *item_at)
 {
     uint8_t *b = NULL;
     uint32_t n = 0;
@@ -707,13 +707,23 @@ static int walk(BtrfsReader *r, Tree t, const Key *first, const Key *limit, Key 
                 rc = IFS_FS_CORRUPT;
                 break;
             }
-            rc = walk(r, child, &key, upper, low, high, floor, visit, context);
+            rc = walk_located(r, child, &key, upper, low, high, floor, visit, context, item_at);
         } else if (order(key, low) >= 0) {
+            if (item_at) {
+                const uint64_t offset = TREE_HEADER + le32(s + 17);
+                if (offset > UINT64_MAX - t.logical) { rc = IFS_FS_CORRUPT; break; }
+                *item_at = t.logical + offset;
+            }
             rc = visit(r, key, b + TREE_HEADER + le32(s + 17), le32(s + 21), context);
         }
     }
     release(r, b);
     return rc;
+}
+static int walk(BtrfsReader *r, Tree t, const Key *first, const Key *limit, Key low, Key high,
+                bool floor, Visitor visit, void *context)
+{
+    return walk_located(r,t,first,limit,low,high,floor,visit,context,NULL);
 }
 static int range(BtrfsReader *r, Tree t, uint64_t id, uint8_t type, Visitor visit, void *context)
 {
@@ -1961,10 +1971,10 @@ int btrfs_reader_readlink(BtrfsReader *r,const char *path,char *out,
 }
 
 /* A Common V2 extent is a physical single-device byte range, never a
- * Btrfs logical bytenr. Inline data and holes have no physical extent;
+ * Btrfs logical bytenr. Plain inline bytes live in the containing leaf;
  * compressed, mirrored and striped data cannot be represented by this contract. */
 typedef struct {
-    uint64_t size,logical,index,first;
+    uint64_t size,logical,index,first,item_at;
     uint32_t count,capacity;
     IfsFsExtentV2 *out;
     IfsFsExtentV2 run;
@@ -1993,13 +2003,32 @@ static int map_extent(BtrfsReader *r,Key k,const uint8_t *p,uint32_t size,void *
     if(!p[20]) {
         const uint64_t ram=le64(p+8);
         if(k.offset || !ram || ram!=m->size || size-21u!=ram)return IFS_FS_CORRUPT;
-        finish_map_run(m);m->logical=ram;
-        return IFS_FS_OK;
+        /* The visitor has validated the leaf and the exact payload size.
+         * Inline bytes start after the 21-byte file-extent header. Do not
+         * invent a data block for them or count them as free space. */
+        if(m->item_at>UINT64_MAX-21u)return IFS_FS_CORRUPT;
+        const uint64_t at=m->item_at+21u;
+        for(size_t i=0;i<r->mappings;++i) {
+            const Mapping *chunk=&r->map[i];
+            if(at<chunk->logical || at-chunk->logical>=chunk->length)continue;
+            const uint64_t delta=at-chunk->logical;
+            if(!(chunk->flags&4u) || ram>chunk->length-delta)return IFS_FS_CORRUPT;
+            if(chunk->stripes!=1u || chunk->stripe[0].device!=r->device)
+                return IFS_FS_UNSUPPORTED;
+            m->run=(IfsFsExtentV2){0,chunk->stripe[0].physical+delta,ram,0u,0u};
+            m->logical=ram;
+            return IFS_FS_OK;
+        }
+        return IFS_FS_CORRUPT;
     }
     if((p[20]!=1u && p[20]!=2u) || size!=53u)return IFS_FS_CORRUPT;
     const uint64_t ram=le64(p+8),disk=le64(p+21),disk_len=le64(p+29),
                    delta=le64(p+37),len=le64(p+45);
-    if(!len || len%r->sector || len>m->size-m->logical)return IFS_FS_CORRUPT;
+    /* Only the last sector may extend beyond EOF. The public byte range
+     * below excludes its padding. */
+    if(!len || len%r->sector ||
+       (len>m->size-m->logical && len-(m->size-m->logical)>=r->sector))
+        return IFS_FS_CORRUPT;
     if(!disk) {
         if(disk_len || delta || p[20]!=1u)return IFS_FS_CORRUPT;
         finish_map_run(m);m->logical+=len;
@@ -2030,6 +2059,11 @@ static int map_extent(BtrfsReader *r,Key k,const uint8_t *p,uint32_t size,void *
     }
     return IFS_FS_CORRUPT;
 }
+static int walk_file_map(BtrfsReader *r,File file,FileMap *map)
+{
+    return walk_located(r,file.tree,NULL,NULL,(Key){file.id,EXTENT_DATA,0},
+        (Key){file.id,EXTENT_DATA,UINT64_MAX},false,map_extent,map,&map->item_at);
+}
 int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
                      IfsFsExtentV2 *out,uint32_t capacity,uint32_t *written)
 {
@@ -2042,7 +2076,7 @@ int btrfs_reader_map(BtrfsReader *r,const char *path,uint64_t first,
     if((f.inode.mode&0170000u)!=0100000u)return IFS_FS_UNSUPPORTED;
     if(!f.inode.size)return IFS_FS_END;
     FileMap m={.size=f.inode.size,.first=first,.capacity=capacity,.out=out};
-    rc=range(r,f.tree,f.id,EXTENT_DATA,map_extent,&m);
+    rc=walk_file_map(r,f,&m);
     if(rc!=IFS_FS_OK)return rc;
     if(m.logical!=m.size) {
         if(!r->implicit_holes)return IFS_FS_CORRUPT;
@@ -2613,13 +2647,38 @@ done:
         btrfs_reader_close(r);
     return rc;
 }
-int btrfs_reader_info(const BtrfsReader *r,IfsFsVolumeInfoV2 *out)
+int btrfs_reader_info(BtrfsReader *r,IfsFsVolumeInfoV2 *out)
 {
     if(!r || !out || out->structure_bytes<sizeof(*out))return IFS_FS_INVALID;
     *out=(IfsFsVolumeInfoV2){.structure_bytes=sizeof(*out),.variant=1u,
         .max_name_bytes=255u,.block_bytes=r->sector,.total_bytes=r->total,
         .free_bytes=r->used<=r->total?r->total-r->used:0u};
-    return r->used<=r->total?IFS_FS_OK:IFS_FS_CORRUPT;
+    if(r->used>r->total)return IFS_FS_CORRUPT;
+#ifndef IFS_BTRFS_FIRMWARE
+    /* bytes_used counts tree and file extents. Subtracting it alone also
+     * advertises reserved mirror stripes and unused system/metadata space.
+     * On a single member return exactly the bytes available to the host
+     * allocation map. Multi-device totals are not a single physical map. */
+    if(r->member_count==1u && r->free_space.logical) {
+        uint64_t cursor=0,available=0;
+        while(cursor<r->host.volume_bytes) {
+            IfsFsAllocationRangeV2 spans[64];uint32_t n=0;
+            int rc=btrfs_reader_allocation(r,cursor,spans,64,&n);
+            if(rc==IFS_FS_UNSUPPORTED)return IFS_FS_OK;
+            if(rc!=IFS_FS_OK)return rc;
+            if(!n)return IFS_FS_CORRUPT;
+            for(uint32_t i=0;i<n;++i) {
+                if(spans[i].physical_offset!=cursor || !spans[i].length ||
+                   spans[i].length>r->host.volume_bytes-cursor)return IFS_FS_CORRUPT;
+                if(spans[i].state==IFS_FS_SPACE_FREE)available+=spans[i].length;
+                cursor+=spans[i].length;
+            }
+        }
+        if(available>r->total)return IFS_FS_CORRUPT;
+        out->free_bytes=available;
+    }
+#endif
+    return IFS_FS_OK;
 }
 typedef struct {uint32_t skip;IfsFsSnapshotV2 *out;} SnapshotSearch;
 static int snapshot_item(BtrfsReader *r,Key key,const uint8_t *p,uint32_t size,void *context)

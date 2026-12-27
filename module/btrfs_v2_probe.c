@@ -418,12 +418,15 @@ static const IfsFsMetadataOpsV2 metadata_ops={
  * Disk layout follows Btrfs's packed tree structures; the existing CRC32C
  * implementation is shared with the production reader. No external mkfs.
  * Mixed block groups require tree nodes and sectors of the same size.
- * Initial free-space records cover the unused portions of both chunks. */
-enum { FMT_SECTOR=4096u,FMT_NODE=FMT_SECTOR,FMT_SYSTEM=1048576u,
+ * Larger volumes get separate DATA and METADATA groups so payload bytes
+ * cannot displace tree blocks. Start the data group beyond the 64 MiB
+ * superblock mirror and stop before the next mirror at 256 GiB. */
+enum { FMT_SECTOR=4096u,FMT_MAX_NODE=65536u,FMT_DATA=72u<<20,FMT_SYSTEM=1048576u,
        FMT_SYSTEM_LEN=4194304u,FMT_MIXED=8388608u,FMT_MIXED_LEN=33554432u };
 #define FMT_RELOC (UINT64_MAX-8u)
 typedef struct {
-    uint8_t raw[FMT_NODE];
+    uint32_t node;
+    uint8_t raw[FMT_MAX_NODE];
 } FormatLeaf;
 static atomic_flag format_gate=ATOMIC_FLAG_INIT;
 static void f16(uint8_t *p,uint32_t x)
@@ -441,7 +444,7 @@ static int fwrite_at(const IfsFsHostRuntimeV2 *h,uint64_t at,const void *p,uint3
 }
 static void leaf_begin(FormatLeaf *leaf,const uint8_t *ids,uint64_t address,uint64_t owner)
 {
-    memset(leaf,0,sizeof(*leaf));
+    memset(leaf->raw,0,leaf->node);
     memcpy(leaf->raw+32,ids,16u);f64(leaf->raw+48,address);
     f64(leaf->raw+56,(UINT64_C(1)<<56)|1u);
     memcpy(leaf->raw+64,ids+32,16u);
@@ -453,13 +456,13 @@ static uint8_t *leaf_item(FormatLeaf *leaf,uint64_t object,uint8_t type,
                           uint64_t offset,uint32_t bytes)
 {
     uint8_t *payload=NULL;
-    return btrfs_leaf_insert(leaf->raw,FMT_NODE,object,type,offset,bytes,&payload)==IFS_FS_OK
+    return btrfs_leaf_insert(leaf->raw,leaf->node,object,type,offset,bytes,&payload)==IFS_FS_OK
         ? payload : NULL;
 }
 static int leaf_commit(const IfsFsHostRuntimeV2 *h,FormatLeaf *leaf)
 {
-    f32(leaf->raw,btrfs_crc32c(leaf->raw+32,FMT_NODE-32u));
-    return fwrite_at(h,le64(leaf->raw+48),leaf->raw,FMT_NODE);
+    f32(leaf->raw,btrfs_crc32c(leaf->raw+32,leaf->node-32u));
+    return fwrite_at(h,le64(leaf->raw+48),leaf->raw,leaf->node);
 }
 static void chunk_record(uint8_t *p,const uint8_t *ids,uint64_t at,uint64_t length,uint64_t flags)
 {
@@ -468,9 +471,9 @@ static void chunk_record(uint8_t *p,const uint8_t *ids,uint64_t at,uint64_t leng
     f16(p+44,1u);f16(p+46,1u);f64(p+48,1u);f64(p+56,at);
     memcpy(p+64,ids+16,16u);
 }
-static void inode_record(uint8_t *p,uint64_t size,uint64_t now)
+static void inode_record(uint8_t *p,uint64_t size,uint64_t now,uint32_t node)
 {
-    f64(p,1u);f64(p+8,1u);f64(p+16,size);f64(p+24,FMT_NODE);
+    f64(p,1u);f64(p+8,1u);f64(p+16,size);f64(p+24,node);
     f32(p+40,1u);f32(p+52,0040755u);f64(p+72,1u);
     for(unsigned i=0;i<4u;++i)f64(p+112u+i*12u,now);
 }
@@ -487,7 +490,7 @@ static uint32_t hash_name(const char *name)
 static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
 {
     /* UUIDs: filesystem, device, chunk tree, top-level subvolume. Unique for every format. */
-    uint8_t ids[64],sb[4096]={0},dev[98]={0},system[80]={0},mixed[80]={0};
+    uint8_t ids[64],sb[4096]={0},dev[98]={0},system[80]={0},mixed[80]={0},data[80]={0};
     int rc=ifs_fs_host_random_bytes_v2(h,ids,sizeof(ids));
     if(rc!=IFS_FS_OK)return rc;
     for(unsigned i=0;i<4u;++i) {
@@ -496,19 +499,24 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     }
     uint64_t now=h->realtime_ns?h->realtime_ns(h->context)/1000000000ull:0u;
     const uint64_t total=h->volume_bytes;
+    const bool separate=total>=(UINT64_C(512)<<20);
+    const uint32_t node=separate?FMT_MAX_NODE:FMT_SECTOR;
+    const uint64_t limit=total<(UINT64_C(256)<<30)?total:(UINT64_C(256)<<30);
+    const uint64_t data_len=separate?(limit-FMT_DATA)&~UINT64_C(65535):0u;
     const uint64_t mirrors[]={UINT64_C(65536), UINT64_C(64)<<20, UINT64_C(256)<<30};
     unsigned mirror_count=0;
     while (mirror_count < sizeof(mirrors)/sizeof(mirrors[0]) &&
            mirrors[mirror_count] <= total && sizeof(sb) <= total-mirrors[mirror_count])
         ++mirror_count;
     const uint64_t owners[]={3u,1u,2u,4u,5u,7u,9u,10u,FMT_RELOC};
-    const uint64_t addr[]={FMT_SYSTEM,FMT_MIXED,FMT_MIXED+FMT_NODE,
-        FMT_MIXED+2u*FMT_NODE,FMT_MIXED+3u*FMT_NODE,
-        FMT_MIXED+4u*FMT_NODE,FMT_MIXED+5u*FMT_NODE,FMT_MIXED+6u*FMT_NODE,
-        FMT_MIXED+7u*FMT_NODE};
+    const uint64_t addr[]={FMT_SYSTEM,FMT_MIXED,FMT_MIXED+node,
+        FMT_MIXED+2u*node,FMT_MIXED+3u*node,
+        FMT_MIXED+4u*node,FMT_MIXED+5u*node,FMT_MIXED+6u*node,
+        FMT_MIXED+7u*node};
     const unsigned trees=sizeof(owners)/sizeof(owners[0]);
     FormatLeaf *leaf=h->allocate(h->context,sizeof(*leaf));
     if(!leaf)return IFS_FS_NO_MEMORY;
+    leaf->node=node;
     uint8_t *v;
 #define ITEM(o,t,f,n) do {v=leaf_item(leaf,(o),(t),(f),(n)); \
     if(!v){rc=IFS_FS_CORRUPT;goto done;}}while(0)
@@ -520,14 +528,17 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     }
     if(h->flush(h->context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
     chunk_record(system,ids,FMT_SYSTEM,FMT_SYSTEM_LEN,2u);
-    chunk_record(mixed,ids,FMT_MIXED,FMT_MIXED_LEN,5u);
-    f64(dev,1u);f64(dev+8,total);f64(dev+16,FMT_SYSTEM_LEN+FMT_MIXED_LEN);
+    chunk_record(mixed,ids,FMT_MIXED,FMT_MIXED_LEN,separate?4u:5u);
+    if(separate)chunk_record(data,ids,FMT_DATA,data_len,1u);
+    f64(dev,1u);f64(dev+8,total);f64(dev+16,FMT_SYSTEM_LEN+FMT_MIXED_LEN+data_len);
     f32(dev+24,FMT_SECTOR);f32(dev+28,FMT_SECTOR);f32(dev+32,FMT_SECTOR);
     memcpy(dev+66,ids+16,16u);memcpy(dev+82,ids,16u);
     leaf_begin(leaf,ids,addr[0],3u);
     ITEM(1u,216u,1u,sizeof(dev));memcpy(v,dev,sizeof(dev));
     ITEM(256u,228u,FMT_SYSTEM,sizeof(system));memcpy(v,system,sizeof(system));
-    ITEM(256u,228u,FMT_MIXED,sizeof(mixed));memcpy(v,mixed,sizeof(mixed));COMMIT();
+    ITEM(256u,228u,FMT_MIXED,sizeof(mixed));memcpy(v,mixed,sizeof(mixed));
+    if(separate){ITEM(256u,228u,FMT_DATA,sizeof(data));memcpy(v,data,sizeof(data));}
+    COMMIT();
 
     /* Root tree: extent/dev/fs/csum/relocation root items, and default
      * subvolume link in the root-tree directory (object six). */
@@ -537,7 +548,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
             ITEM(5u,12u,6u,17u);f16(v+8,7u);memcpy(v+10,"default",7u);
         }
         if(i==5u) {
-            ITEM(6u,1u,0u,160u);inode_record(v,14u,now);
+            ITEM(6u,1u,0u,160u);inode_record(v,14u,now,node);
             ITEM(6u,12u,6u,12u);f16(v+8,2u);memcpy(v+10,"..",2u);
             ITEM(6u,84u,hash_name("default"),37u);
             fkey(v,5u,132u,UINT64_MAX);f64(v+17,1u);f16(v+27,7u);
@@ -545,9 +556,9 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
         }
         ITEM(owners[i],132u,0u,439u);
         f64(v+160,1u);f64(v+168,(owners[i]==5u||owners[i]==FMT_RELOC)?256u:0u);
-        f64(v+176,addr[i]);f64(v+192,FMT_NODE);f32(v+216,1u);
+        f64(v+176,addr[i]);f64(v+192,node);f32(v+216,1u);
         f64(v+239,1u);
-        if(owners[i]==5u||owners[i]==FMT_RELOC)inode_record(v,0u,now);
+        if(owners[i]==5u||owners[i]==FMT_RELOC)inode_record(v,0u,now,node);
         if(owners[i]==5u) {
             memcpy(v+247u,ids+48u,16u);
             f64(v+295u,1u);f64(v+303u,1u);
@@ -564,15 +575,18 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
         v[24]=176u;f64(v+25,owners[i]);
         if(i==0u||i==1u) {
             ITEM(addr[i],192u,i?FMT_MIXED_LEN:FMT_SYSTEM_LEN,24u);
-            f64(v,i?(trees-1u)*FMT_NODE:FMT_NODE);f64(v+8,256u);f64(v+16,i?5u:2u);
+            f64(v,i?(trees-1u)*node:node);f64(v+8,256u);f64(v+16,i?(separate?4u:5u):2u);
         }
+    }
+    if(separate){
+        ITEM(FMT_DATA,192u,data_len,24u);f64(v+8,256u);f64(v+16,1u);
     }
     COMMIT();
     leaf_begin(leaf,ids,addr[3],4u);
-    for(unsigned i=0;i<2u;++i) {
-        const uint64_t at=i?FMT_MIXED:FMT_SYSTEM;
+    for(unsigned i=0;i<(separate?3u:2u);++i) {
+        const uint64_t at=i==2u?FMT_DATA:i?FMT_MIXED:FMT_SYSTEM;
         ITEM(1u,204u,at,48u);f64(v,3u);f64(v+8,256u);
-        f64(v+16,at);f64(v+24,i?FMT_MIXED_LEN:FMT_SYSTEM_LEN);
+        f64(v+16,at);f64(v+24,i==2u?data_len:i?FMT_MIXED_LEN:FMT_SYSTEM_LEN);
         memcpy(v+32,ids+32,16u);
     }
     COMMIT();
@@ -585,12 +599,16 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
             /* Each initial block group has one contiguous free run after
              * the tree blocks. FREE_SPACE_EXTENT records carry no payload. */
             ITEM(FMT_SYSTEM,198u,FMT_SYSTEM_LEN,8u);f32(v,1u);
-            ITEM(FMT_SYSTEM+FMT_NODE,199u,FMT_SYSTEM_LEN-FMT_NODE,0u);
-            const uint64_t occupied=(trees-1u)*FMT_NODE;
+            ITEM(FMT_SYSTEM+node,199u,FMT_SYSTEM_LEN-node,0u);
+            const uint64_t occupied=(trees-1u)*node;
             ITEM(FMT_MIXED,198u,FMT_MIXED_LEN,8u);f32(v,1u);
             ITEM(FMT_MIXED+occupied,199u,FMT_MIXED_LEN-occupied,0u);
+            if(separate){
+                ITEM(FMT_DATA,198u,data_len,8u);f32(v,1u);
+                ITEM(FMT_DATA,199u,data_len,0u);
+            }
         } else if(owners[i]!=7u) {
-            ITEM(256u,1u,0u,160u);inode_record(v,0u,now);
+            ITEM(256u,1u,0u,160u);inode_record(v,0u,now,node);
             ITEM(256u,12u,256u,12u);f16(v+8,2u);memcpy(v+10,"..",2u);
         }
         COMMIT();
@@ -598,11 +616,11 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
     if(h->flush(h->context)!=0){rc=IFS_FS_IO_ERROR;goto done;}
     memcpy(sb+32,ids,16u);f64(sb+56,1u);memcpy(sb+64,"_BHRfS_M",8u);
     f64(sb+72,1u);f64(sb+80,addr[1]);f64(sb+88,addr[0]);
-    f64(sb+112,total);f64(sb+120,trees*FMT_NODE);f64(sb+128,6u);f64(sb+136,1u);
-    f32(sb+144,FMT_SECTOR);f32(sb+148,FMT_NODE);f32(sb+152,FMT_NODE);
+    f64(sb+112,total);f64(sb+120,trees*node);f64(sb+128,6u);f64(sb+136,1u);
+    f32(sb+144,FMT_SECTOR);f32(sb+148,node);f32(sb+152,node);
     f32(sb+156,FMT_SECTOR);f32(sb+160,97u);f64(sb+164,1u);
     f64(sb+180,3u); /* free-space tree present and current */
-    f64(sb+188,0x106u); /* mixed groups, default subvol, skinny metadata */
+    f64(sb+188,separate?0x102u:0x106u); /* default subvol, skinny metadata */
     memcpy(sb+201,dev,sizeof(dev));memcpy(sb+299,label,strlen(label));
     f64(sb+555,UINT64_MAX);f64(sb+563,1u);
     /* Seed the first recovery slot with the generation actually published.
@@ -614,7 +632,7 @@ static int format_impl(const IfsFsHostRuntimeV2 *h,const char *label)
         f64(backup+16u*i+8u,1u);
     }
     f64(backup+96u,total);
-    f64(backup+104u,trees*FMT_NODE);
+    f64(backup+104u,trees*node);
     f64(backup+112u,1u);
     fkey(sb+811,256u,228u,FMT_SYSTEM);memcpy(sb+828,system,80u);
     for (unsigned i=mirror_count; i; --i) {
@@ -650,7 +668,7 @@ static int format_volume(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(variant!=1u || flags || h->logical_sector_bytes>FMT_SECTOR ||
-       h->volume_bytes%FMT_NODE || h->volume_bytes<128ull*1024u*1024u ||
+       h->volume_bytes%FMT_SECTOR || h->volume_bytes<128ull*1024u*1024u ||
        h->volume_bytes>(uint64_t)INT64_MAX)return IFS_FS_UNSUPPORTED;
     if(!label)label="";
     if(strlen(label)>255u || strchr(label,'/'))return IFS_FS_INVALID;

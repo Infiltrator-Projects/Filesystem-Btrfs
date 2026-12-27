@@ -27,6 +27,8 @@ The current native hosted descriptor exposes CORE create, rename, remove, write 
 
 ## 4. Integrity, mutation, allocation and recovery
 
+The tested large-volume layout uses separate data and metadata block groups. The formatter and transaction allocator keep tree nodes out of file data. The hosted planner supports 10 percent free growth gaps on the qualified dedicated data layout. Validation includes payload comparison, physical extent checks and independent read-only data checksum verification. This result does not qualify every RAID or snapshot configuration.
+
 Hosted mutations use native copy-on-write transactions, delayed-reference/backreference updates, checksum publication and member-specific superblock/device items. Mirrored and striped writes are placed through the native chunk map; RAID5/6 writes update P/Q parity and scrub can reconstruct or repair damaged data and parity stripes. Snapshot create/delete/revert and file relocation publish replacement roots before retiring old extents. Active tree-log replay, encrypted extents, unsupported feature bits and unsupported tree shapes remain fail-closed rather than being approximated. The formatter deliberately creates the documented single-device profile; mounting and mutation support authenticated multi-device media. For destructive operations, require the applicable exclusive writable host, durability contract and format-specific validation. Never silently substitute a kernel or FUSE driver or treat a rejected or unavailable operation as success.
 
 ## 5. Build, installation and release

@@ -83,7 +83,9 @@ int main(int argc,char **argv)
     CHECK(core->probe(&ro,&detected)==IFS_FS_OK && detected==variant);
     CHECK(core->mount(&ro,&mount,&info)==IFS_FS_OK && mount);
     CHECK(info.variant==variant && info.total_bytes==m.bytes &&
-          info.free_bytes==m.bytes-9u*4096u);
+          /* Prefix + system chunk + eight mixed-group tree nodes
+           * + the secondary superblock reservation. */
+          info.free_bytes==m.bytes-5u*1024u*1024u-8u*4096u-65536u);
     char label[257],tiny[2]={'X','X'};
     uint32_t label_bytes=0;
     CHECK(vol->label && vol->set_label &&

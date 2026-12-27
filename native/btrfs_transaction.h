@@ -283,7 +283,18 @@ static int tx_flatten_tree(BtrfsReader *r,Tree tree,uint8_t **out,uint32_t *capa
         if(r->node>UINT32_MAX/3u){release(r,root);return IFS_FS_NO_MEMORY;}
         uint32_t bytes=3u*r->node;uint8_t *flat=allocate(r,bytes);
         if(!flat){release(r,root);return IFS_FS_NO_MEMORY;}
-        memset(flat,0,bytes);memcpy(flat,root,r->node);release(r,root);
+        /* Rebase payload offsets to the enlarged leaf. Copying the old
+         * offsets verbatim would strand all growth space above the data. */
+        memset(flat,0,bytes);memcpy(flat,root,101);
+        infiltratr_store_le32(flat+96,0);
+        for(uint32_t i=0;i<children;++i) {
+            const uint8_t *slot=root+101+25*i;Key k=disk_key(slot);
+            uint8_t *dest;uint32_t n=le32(slot+21);
+            rc=btrfs_leaf_insert(flat,bytes,k.id,k.type,k.offset,n,&dest);
+            if(rc!=IFS_FS_OK){release(r,root);release(r,flat);return rc;}
+            memcpy(dest,root+101+le32(slot+17),n);
+        }
+        release(r,root);
         *out=flat;*capacity=bytes;return IFS_FS_OK;
     }
     if(tree.level!=1 || !children){release(r,root);return IFS_FS_UNSUPPORTED;}
@@ -649,6 +660,14 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
                 tx->branch_child_capacity[i]=tx->branch_capacity[i]/r->node;
                 tx->branch_reserved+=tx->branch_child_capacity[i];
             }
+        } else if(i==TX_CSUM && !tx->compact_only && change_csum) {
+            /* A fresh checksum root starts life as a leaf too. Reserve
+             * private children before allocating data, even on first split. */
+            rc=tx_flatten_tree(r,tx->old[i],&tx->leaf[i],&tx->branch_capacity[i]);
+            if(rc==IFS_FS_OK) {
+                tx->branch_child_capacity[i]=tx->branch_capacity[i]/r->node;
+                tx->branch_reserved+=tx->branch_child_capacity[i];
+            }
         } else rc=load_node(r,tx->old[i],NULL,NULL,&tx->leaf[i],&n);
         if(rc!=IFS_FS_OK)return rc;
     }
@@ -690,7 +709,10 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         uint64_t metadata=(tx->trees+tx->branch_reserved)*r->node;
         bool colocate=data_bytes && (tx->snapshot || type==5u);
         if(colocate && data_bytes>UINT64_MAX-metadata)return IFS_FS_NO_SPACE;
-        placement=parity?
+        /* The public allocation map deliberately marks an unused
+         * metadata-only address RESERVED. Resolve it from the private
+         * free-space tree and cross-check it against live extents. */
+        placement=(parity || type==4u)?
             tx_find_free_logical(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh):
             tx_find_free(tx,m,metadata+(colocate?data_bytes:0u),&tx->fresh);
         if(placement==IFS_FS_OK) {
@@ -715,7 +737,7 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
     uint8_t *item=tx_find_root(roots,r->files.owner,NULL,&bytes);
     if(!item || bytes<439)return IFS_FS_UNSUPPORTED;
     if(le64(item+208)&1)return IFS_FS_ACCESS;
-    tx->data_kind=tx->snapshot?2u:1u;
+    tx->data_kind=tx->snapshot?4u:1u;
     if(!data_bytes) {
         tx->data_chunk=tx->chunk;
         tx->data_fresh=tx->fresh+(tx->trees+tx->branch_reserved)*r->node;
@@ -758,7 +780,7 @@ static int tx_move_roots(BtrfsTransaction *tx,unsigned begin,unsigned end)
             (i==TX_FILE && filesystem_tree_owner(header_owner));
         if(rc!=IFS_FS_OK || !valid_owner)
             return rc==IFS_FS_OK?IFS_FS_UNSUPPORTED:rc;
-        const Mapping *old_group=tx_mapping(r,old.logical,r->node,2u);
+        const Mapping *old_group=tx_mapping(r,old.logical,r->node,4u);
         if(!old_group)return IFS_FS_UNSUPPORTED;
         if(i==TX_FILE)infiltratr_store_le64(tx->leaf[i]+88,old.owner);
         rc=tx_add_metadata_item(tx,at,tx->leaf[i][100],old.owner,tx->leaf[i]);
@@ -777,7 +799,7 @@ static int tx_move_roots(BtrfsTransaction *tx,unsigned begin,unsigned end)
                 infiltratr_store_le64(item+295,tx->generation);
                 infiltratr_store_le64(item+327,tx->now/1000000000);
                 infiltratr_store_le32(item+335,(uint32_t)(tx->now%1000000000));
-            } else if(tx->branch_index[i])infiltratr_store_le64(item+192,
+            } else if(tx->branch_capacity[i])infiltratr_store_le64(item+192,
                 (tx->branch_child_count[i]+1u)*(uint64_t)r->node);
         }
         infiltratr_store_le64(tx->leaf[i]+48,at);
@@ -904,7 +926,7 @@ static int tx_group_free_runs(BtrfsTransaction *tx,const Mapping *group)
  * The reservation includes three growth leaves beyond the committed fanout. */
 static int tx_pack_indexed_tree(BtrfsTransaction *tx,unsigned tree)
 {
-    if(!tx->branch_index[tree])return IFS_FS_OK;
+    if(!tx->branch_capacity[tree])return IFS_FS_OK;
     BtrfsReader *r=tx->r;uint8_t *flat=tx->leaf[tree];
     uint32_t count=le32(flat+96),pages=1,used=101;
     for(uint32_t i=0;i<count;++i) {
@@ -958,7 +980,7 @@ static int tx_pack_indexed_tree(BtrfsTransaction *tx,unsigned tree)
         uint8_t *slot=tx->branch_index[tree]+101+33*i;
         Key first=disk_key(slot);bool freed;
         Tree old={le64(slot+17),le64(slot+25),tx->old[tree].owner,0};
-        const Mapping *group=tx_mapping(r,old.logical,r->node,2u);
+        const Mapping *group=tx_mapping(r,old.logical,r->node,4u);
         if(!group){rc=IFS_FS_UNSUPPORTED;break;}
         rc=tx_drop_metadata_item(tx,old,&first,old.owner,tx->old[tree].logical,&freed);
         if(rc==IFS_FS_OK && freed)rc=tx_group_delta(tx,group,r->node,false);
@@ -1080,7 +1102,7 @@ static int tx_publish(BtrfsTransaction *tx)
         rc=tx_group_free_runs(tx,tx->groups[i]);
     if(rc!=IFS_FS_OK || tx->planning)return rc;
     if(tx->child_count) {
-        rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,2,tx->children);
+        rc=tx_write_logical(tx,tx->children_at,tx->child_count*r->node,4,tx->children);
         if(rc!=IFS_FS_OK)return rc;
     }
     for(unsigned tree=0;tree<tx->trees;++tree) {
@@ -1089,7 +1111,7 @@ static int tx_publish(BtrfsTransaction *tx)
             btrfs_block_digest(r->checksum_type,
                 tx->branch_children[tree]+(size_t)i*r->node,r->node);
         rc=tx_write_logical(tx,tx->branch_at[tree],
-            tx->branch_child_count[tree]*r->node,2,tx->branch_children[tree]);
+            tx->branch_child_count[tree]*r->node,4,tx->branch_children[tree]);
         if(rc!=IFS_FS_OK)return rc;
     }
     if(tx->chunk_leaf) {
@@ -1109,7 +1131,7 @@ static int tx_publish(BtrfsTransaction *tx)
     for(unsigned i=0;i<tx->trees;++i) {
         if(!tx->old[i].logical)continue;
         btrfs_block_digest(r->checksum_type,tx->leaf[i],r->node);
-        rc=tx_write_logical(tx,le64(tx->leaf[i]+48),r->node,2,tx->leaf[i]);
+        rc=tx_write_logical(tx,le64(tx->leaf[i]+48),r->node,4,tx->leaf[i]);
         if(rc!=IFS_FS_OK)return rc;
     }
     for(size_t member=0;member<r->member_count;++member)
@@ -1894,8 +1916,31 @@ done:
     return rc;
 }
 
+typedef struct {
+    uint64_t id,size,destination,reserve;
+    uint8_t digest[32];
+} Relocation;
+
+/* Growth uses a dedicated single-device data group. Recheck both the
+ * extent records and the physical allocation page before publication.
+ * A planned gap stays free, it is never a fake allocation or file. */
+static int tx_growth_free(BtrfsReader *r,const Mapping *m,uint64_t at,uint64_t bytes)
+{
+    if(!m || m->flags!=1u || m->stripes!=1u || m->stripe[0].device!=r->device ||
+       at<m->logical || at-m->logical>=m->length || bytes>m->length-(at-m->logical))
+        return IFS_FS_UNSUPPORTED;
+    const uint64_t physical=m->stripe[0].physical+(at-m->logical);
+    IfsFsAllocationRangeV2 span;uint32_t n=0;
+    int rc=btrfs_reader_allocation(r,physical,&span,1u,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    if(n!=1 || span.physical_offset!=physical || span.state!=IFS_FS_SPACE_FREE ||
+       span.length<bytes)return IFS_FS_NO_SPACE;
+    return IFS_FS_OK;
+}
+
 static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *source,
-                          uint32_t bytes,bool truncate,bool relocate,bool planning)
+                          uint32_t bytes,bool truncate,bool relocate,bool planning,
+                          const Relocation *move)
 {
     int rc;
     if((file.inode.mode&0170000u)!=0100000u || file.tree.owner!=r->files.owner)
@@ -1948,6 +1993,18 @@ static int tx_change_data(BtrfsReader *r,File file,uint64_t offset,const void *s
     BtrfsTransaction tx={.planning=planning};
     rc=tx_open(&tx,r,(uint32_t)allocated,true);
     if(rc!=IFS_FS_OK)goto done;
+    if(move && move->reserve) {
+        if(!relocate || !allocated || move->size!=size || move->id!=file.id ||
+           tx.chunk->flags!=4u || move->reserve>UINT64_MAX-allocated) {
+            rc=IFS_FS_UNSUPPORTED;goto done;
+        }
+        uint64_t span=allocated+move->reserve;
+        const Mapping *m=tx_mapping(r,move->destination,span,1u);
+        rc=tx_growth_free(r,m,move->destination,span);
+        if(rc==IFS_FS_OK)rc=tx_confirm_free(&tx,m,move->destination,span);
+        if(rc!=IFS_FS_OK)goto done;
+        tx.data_chunk=m;tx.data_fresh=move->destination;
+    }
     uint8_t *leaf=tx.leaf[TX_FILE];
     Key key={file.id,EXTENT_DATA,0};
     uint32_t index=btrfs_slot_index(leaf,key.id,key.type,key.offset), count=le32(leaf+96);
@@ -2018,7 +2075,7 @@ int btrfs_reader_change_data(BtrfsReader *r,const char *path,uint64_t offset,
         return IFS_FS_INVALID;
     File f;
     int rc=resolve_open_target(r,path,false,&f);
-    return rc==IFS_FS_OK ? tx_change_data(r,f,offset,source,bytes,truncate,false,false) : rc;
+    return rc==IFS_FS_OK ? tx_change_data(r,f,offset,source,bytes,truncate,false,false,NULL) : rc;
 }
 
 static void tx_store_time(uint8_t *field,int64_t ns)
@@ -2810,7 +2867,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
        !memcmp(item+263,zero,16) || memcmp(item+279,zero,16)){rc=IFS_FS_UNSUPPORTED;goto done;}
     uint64_t snapshot_bytes=le64(item+192);
     Tree tree={le64(item+176),le64(item+160),id,item[238]};
-    const Mapping *snapshot_group=tx_mapping(r,tree.logical,r->node,2u);
+    const Mapping *snapshot_group=tx_mapping(r,tree.logical,r->node,4u);
     if(!snapshot_group){rc=IFS_FS_UNSUPPORTED;goto done;}
     Key uuid_key={le64(item+247),251,le64(item+255)};
     item=tx_find(tx.leaf[TX_UUID],uuid_key,&size);
@@ -2852,7 +2909,7 @@ int btrfs_reader_delete_snapshot(BtrfsReader *r,uint64_t id)
         for(uint32_t i=0;rc==IFS_FS_OK && i<count;++i) {
             uint8_t *slot=snapshot+101+33*i,*child=NULL;Key first=disk_key(slot),limit;
             Tree branch={le64(slot+17),le64(slot+25),id,0};uint32_t records;
-            const Mapping *group=tx_mapping(r,branch.logical,r->node,2u);
+            const Mapping *group=tx_mapping(r,branch.logical,r->node,4u);
             if(!group){rc=IFS_FS_UNSUPPORTED;break;}
             if(i+1<count)limit=disk_key(slot+33);
             rc=load_node(r,branch,&first,i+1<count?&limit:NULL,&child,&records);
@@ -2892,10 +2949,6 @@ done:
     return rc;
 }
 
-typedef struct {
-    uint64_t id,size;
-    uint8_t digest[32];
-} Relocation;
 struct BtrfsPlan {
     uint64_t generation;
     size_t count,done;
@@ -2905,7 +2958,7 @@ struct BtrfsPlan {
 static int tx_map_count(BtrfsReader *r,File file,uint64_t *runs,bool *preallocated)
 {
     FileMap m={.size=file.inode.size};
-    int rc=range(r,file.tree,file.id,EXTENT_DATA,map_extent,&m);
+    int rc=walk_file_map(r,file,&m);
     if(rc!=IFS_FS_OK)return rc;
     if(m.logical!=m.size) {
         if(!r->implicit_holes)return IFS_FS_CORRUPT;
@@ -2969,7 +3022,7 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
     /* The normal transaction path already collects and repacks level-one
      * file trees. Permit those trees for planning and execution as well;
      * tx_open still validates every child and the allocation backrefs. */
-    if(policy || r->files.level>1 || !filesystem_tree_owner(r->files.owner))
+    if((policy && policy!=10u) || r->files.level>1 || !filesystem_tree_owner(r->files.owner))
         return IFS_FS_UNSUPPORTED;
     bool whole=!strcmp(path,"/");
     File target;
@@ -2993,6 +3046,7 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
     BtrfsPlan *plan=allocate(r,sizeof(*plan)+(size_t)count*sizeof(Relocation));
     if(!plan){tx_close(&tx);return IFS_FS_NO_MEMORY;}
     *plan=(BtrfsPlan){.generation=r->generation};
+    uint64_t required=0u;
     for(unsigned i=0;i<count;++i) {
         uint8_t *slot=leaf+101+25*i;
         Key k=disk_key(slot);
@@ -3005,7 +3059,7 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
         unsigned pos=btrfs_slot_index(leaf,k.id,EXTENT_DATA,0);
         if(pos<count) {
             uint8_t *entry=leaf+101+25*pos;Key extent=disk_key(entry);
-            if(extent.id==k.id && extent.type==EXTENT_DATA && !extent.offset &&
+            if(!policy && extent.id==k.id && extent.type==EXTENT_DATA && !extent.offset &&
                le32(entry+21)>=21 && !leaf[101+le32(entry+17)+20])continue;
         }
         uint64_t runs;bool preallocated;
@@ -3015,14 +3069,40 @@ int btrfs_reader_plan(BtrfsReader *r,const char *path,uint32_t policy,BtrfsPlan 
          * its native PREALLOC state and checksum semantics. Keep it visible
          * to MAP, but leave it out of relocation plans until a transaction
          * can recreate the reservation itself. */
-        if(preallocated)continue;
-        if(runs<2)continue;
-        rc=tx_change_data(r,f,0,NULL,0,false,true,true);
+        if(preallocated && policy){rc=IFS_FS_UNSUPPORTED;break;}
+        if(preallocated || (!policy && runs<2))continue;
+        rc=tx_change_data(r,f,0,NULL,0,false,true,true,NULL);
         if(rc!=IFS_FS_OK)break;
         Relocation *move=&plan->files[plan->count++];
-        move->id=f.id;move->size=f.inode.size;
+        *move=(Relocation){.id=f.id,.size=f.inode.size};
+        if(policy) {
+            const uint64_t sectors=move->size/r->sector+(move->size%r->sector!=0u);
+            const uint64_t extra=sectors/10u+(sectors%10u!=0u);
+            if(sectors+extra>(UINT64_MAX-required)/r->sector){rc=IFS_FS_NO_SPACE;break;}
+            move->destination=required;
+            move->reserve=extra*r->sector;
+            required+=(sectors+extra)*r->sector;
+        }
         rc=tx_file_digest(r,f,move->digest);
         if(rc!=IFS_FS_OK)break;
+    }
+    if(rc==IFS_FS_OK && required) {
+        /* Reserve one free run for the complete batch before the first
+         * mutation. Subsequent per-file CoW commits use disjoint offsets.
+         * Metadata allocations cannot occupy these data-only sectors. */
+        rc=IFS_FS_UNSUPPORTED;
+        for(size_t i=0;tx.chunk->flags==4u && i<r->mappings;++i) {
+            const Mapping *m=&r->map[i];
+            if(m->flags!=1u || m->stripes!=1u || m->stripe[0].device!=r->device)continue;
+            uint64_t first=0;
+            rc=tx_find_free_logical(&tx,m,required,&first);
+            if(rc==IFS_FS_OK)rc=tx_growth_free(r,m,first,required);
+            if(rc==IFS_FS_NO_SPACE)continue;
+            if(rc==IFS_FS_OK) {
+                for(size_t k=0;k<plan->count;++k)plan->files[k].destination+=first;
+            }
+            break;
+        }
     }
     tx_close(&tx);
     if(rc==IFS_FS_OK)*out=plan;
@@ -3044,7 +3124,7 @@ int btrfs_reader_execute(BtrfsReader *r,BtrfsPlan *plan,uint64_t *moved)
         int rc=inode(r,f.tree,f.id,&f.inode);
         if(rc!=IFS_FS_OK)return rc;
         if(f.inode.size!=move->size)return IFS_FS_CORRUPT;
-        rc=tx_change_data(r,f,0,NULL,0,false,true,false);
+        rc=tx_change_data(r,f,0,NULL,0,false,true,false,move);
         if(rc!=IFS_FS_OK)return rc;
         plan->generation=r->generation;
         *moved+=move->size;
@@ -3066,6 +3146,20 @@ int btrfs_reader_verify_plan(BtrfsReader *r,const BtrfsPlan *plan)
         rc=tx_map_count(r,f,&runs,&preallocated);
         if(rc!=IFS_FS_OK || runs!=1 || preallocated)
             return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;
+        if(move->reserve) {
+            uint64_t bytes=(move->size+r->sector-1u)/r->sector*r->sector;
+            const Mapping *m=tx_mapping(r,move->destination,bytes+move->reserve,1u);
+            rc=tx_growth_free(r,m,move->destination+bytes,move->reserve);
+            if(rc!=IFS_FS_OK)return rc;
+            IfsFsExtentV2 extent={0};
+            FileMap map={.size=move->size,.capacity=1u,.out=&extent};
+            rc=walk_file_map(r,f,&map);
+            if(rc!=IFS_FS_OK)return rc;
+            finish_map_run(&map);
+            if(map.count!=1 || extent.logical_offset || extent.length!=move->size ||
+               extent.physical_offset!=m->stripe[0].physical+(move->destination-m->logical))
+                return IFS_FS_CORRUPT;
+        }
         rc=tx_file_digest(r,f,digest);
         if(rc!=IFS_FS_OK || memcmp(digest,move->digest,sizeof(digest)))
             return rc==IFS_FS_OK?IFS_FS_CORRUPT:rc;

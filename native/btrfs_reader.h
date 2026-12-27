@@ -35,7 +35,7 @@ int btrfs_reader_trim(BtrfsReader *,uint64_t,uint64_t);
 int btrfs_reader_allocation(BtrfsReader *,uint64_t,IfsFsAllocationRangeV2 *,uint32_t,uint32_t *);
 int btrfs_reader_open(const IfsFsHostRuntimeV2 *host, BtrfsReader **out);
 void btrfs_reader_close(BtrfsReader *reader);
-int btrfs_reader_info(const BtrfsReader *,IfsFsVolumeInfoV2 *);
+int btrfs_reader_info(BtrfsReader *,IfsFsVolumeInfoV2 *);
 int btrfs_reader_label(const BtrfsReader *,char *,uint32_t,uint32_t *);
 int btrfs_reader_set_label(BtrfsReader *,const char *);
 int btrfs_reader_sync(BtrfsReader *);

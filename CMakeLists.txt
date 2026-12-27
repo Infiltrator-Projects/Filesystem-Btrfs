@@ -35,6 +35,21 @@ if(BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties;")
 elseif(NOT BTRFS_ZSTD_CODE MATCHES "blockProperties_t blockProperties =")
   message(FATAL_ERROR "Pinned Zstandard decoder no longer matches the audited initialization fix")
 endif()
+# The encoded block length cannot exceed the Zstandard block limit.
+# Check it before the inlined raw copy as well as checking the input
+# remainder. This also bounds GCC's size analysis in freestanding builds.
+set(BTRFS_BLOCK_SIZE_CHECK "RETURN_ERROR_IF(cBlockSize > ZSTD_BLOCKSIZE_MAX, corruption_detected, \"\");")
+set(BTRFS_BLOCK_SIZE_ANCHOR "size_t const cBlockSize = ZSTD_getcBlockSize(ip, remainingSrcSize, &blockProperties);\n        if (ZSTD_isError(cBlockSize)) return cBlockSize;")
+string(FIND "${BTRFS_ZSTD_CODE}" "${BTRFS_BLOCK_SIZE_CHECK}" BTRFS_GUARD)
+if(BTRFS_GUARD EQUAL -1)
+  string(FIND "${BTRFS_ZSTD_CODE}" "${BTRFS_BLOCK_SIZE_ANCHOR}" BTRFS_ANCHOR)
+  if(BTRFS_ANCHOR EQUAL -1)
+    message(FATAL_ERROR "Missing pinned Zstandard block validation site")
+  endif()
+  string(REPLACE "${BTRFS_BLOCK_SIZE_ANCHOR}" "${BTRFS_BLOCK_SIZE_ANCHOR}\n        ${BTRFS_BLOCK_SIZE_CHECK}"
+    BTRFS_ZSTD_CODE "${BTRFS_ZSTD_CODE}")
+  file(WRITE "${BTRFS_ZSTD_DECODER}" "${BTRFS_ZSTD_CODE}")
+endif()
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
   "#define LD_VERSION \"${PROJECT_VERSION}\"\n")
