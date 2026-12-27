@@ -81,7 +81,7 @@ nm -D --defined-only "$so" | awk -v symbol="$abi" '$NF == symbol { found=1 } END
 while IFS= read -r needed; do
   [[ -n "$needed" ]] || continue
   case "$needed" in
-    libc.so.6|libpthread.so.0|libm.so.6|ld-linux-x86-64.so.2|libcrypto.so.3|libsqlite3.so.0|libstdc++.so.6|libgcc_s.so.1|libz.so.1|liblzo2.so.2|libzstd.so.1) ;;
+    libc.so.6|libpthread.so.0|libm.so.6|ld-linux-x86-64.so.2|libcrypto.so.3|libsqlite3.so.0|libstdc++.so.6|libgcc_s.so.1) ;;
     *) echo "Unexpected filesystem runtime dependency: $needed" >&2; exit 1 ;;
   esac
 done < <(readelf -d "$so" | sed -nE 's/.*\(NEEDED\).*Shared library: \[([^]]+)\].*/\1/p')

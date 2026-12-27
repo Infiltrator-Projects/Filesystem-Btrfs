@@ -25,17 +25,17 @@ check_tools() {
     command -v "$cmd" >/dev/null 2>&1 || { echo "Missing tool $cmd" >&2; missing=1; }
   done
   if [[ -f /var/lib/dpkg/status ]]; then
-    for cmd in build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev zlib1g-dev liblzo2-dev libzstd-dev; do
+    for cmd in build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev; do
       [[ $(dpkg-query -W -f='${Status}' "$cmd" 2>/dev/null || true) == 'install ok installed' ]] || { echo "Missing package $cmd" >&2; missing=1; }
     done
   else
     # Builds in a compiler sysroot have no Debian status file.
-    pkg-config --exists openssl sqlite3 zlib lzo2 libzstd || missing=1
+    pkg-config --exists openssl sqlite3 || missing=1
   fi
   if ((missing)); then
     [[ $1 == install ]] || { echo 'Missing native BTRFS build prerequisites' >&2; exit 1; }
-    if ((EUID != 0)); then sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev zlib1g-dev liblzo2-dev libzstd-dev;
-    else apt-get update; apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev zlib1g-dev liblzo2-dev libzstd-dev; fi
+    if ((EUID != 0)); then sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev;
+    else apt-get update; apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev; fi
   fi
 }
 runtime_deps() {
@@ -48,9 +48,6 @@ runtime_deps() {
       libsqlite3.so.0) if [[ $seen != *" sqlite "* ]]; then result="$result, libsqlite3-0";seen="$seen sqlite ";fi;;
       libstdc++.so.6) if [[ $seen != *" stdcpp "* ]]; then result="$result, libstdc++6";seen="$seen stdcpp ";fi;;
       libgcc_s.so.1) if [[ $seen != *" gcc "* ]]; then result="$result, libgcc-s1";seen="$seen gcc ";fi;;
-      libz.so.1) result="$result, zlib1g";;
-      liblzo2.so.2) result="$result, liblzo2-2";;
-      libzstd.so.1) result="$result, libzstd1";;
       *) echo "Unexpected BTRFS runtime library: $lib" >&2; return 1;;
     esac
   done < <(readelf -d "$so" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')

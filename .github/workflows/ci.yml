@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the independent Btrfs image builder
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs zlib1g-dev liblzo2-dev libzstd-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs
       - name: Test native Common V2 interface and corrupted media
         run: |
           set -euo pipefail

@@ -5,10 +5,6 @@ project(FilesystemBtrfs VERSION ${FILESYSTEM_VERSION} LANGUAGES C)
 include(CTest)
 include(FetchContent)
 find_package(OpenSSL REQUIRED)
-find_package(ZLIB REQUIRED)
-find_library(BTRFS_LZO_ENCODER NAMES lzo2 REQUIRED)
-find_library(BTRFS_ZSTD_ENCODER NAMES zstd REQUIRED)
-find_path(BTRFS_LZO_INCLUDE NAMES lzo/lzo1x.h REQUIRED)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -35,7 +31,7 @@ add_custom_command(OUTPUT "${BTRFS_FIRMWARE_ELF}"
     "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
   VERBATIM)
 add_custom_target(btrfs-firmware DEPENDS "${BTRFS_FIRMWARE_ELF}")
-add_library(btrfs-driver SHARED native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
+add_library(btrfs-driver SHARED native/btrfs_compress.c native/btrfs_zstd.c native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c)
 add_dependencies(btrfs-driver btrfs-firmware)
 set_property(TARGET btrfs-driver APPEND PROPERTY LINK_DEPENDS "${BTRFS_FIRMWARE_ELF}")
 add_custom_command(TARGET btrfs-driver POST_BUILD
@@ -54,9 +50,7 @@ target_link_options(btrfs-driver PRIVATE
 target_include_directories(btrfs-driver PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/native"
   "${infiltratr_common_SOURCE_DIR}/include")
-target_include_directories(btrfs-driver PRIVATE "${BTRFS_LZO_INCLUDE}")
-target_link_libraries(btrfs-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto
-  ZLIB::ZLIB "${BTRFS_LZO_ENCODER}" "${BTRFS_ZSTD_ENCODER}")
+target_link_libraries(btrfs-driver PRIVATE InfiltratrCommon::Common OpenSSL::Crypto)
 
 if(BUILD_TESTING)
   add_executable(btrfs-readonly-media tests/test_readonly_media.c)
@@ -108,13 +102,10 @@ if(BUILD_TESTING)
   # providers. The real-image Common V2 tests above remain mandatory.
   add_executable(btrfs-duplicate-directory-test
     tests/test_btrfs_duplicate_directory.c
-    native/btrfs_checksum.c native/btrfs_zstd.c)
+    native/btrfs_checksum.c native/btrfs_zstd.c native/btrfs_compress.c)
   target_include_directories(btrfs-duplicate-directory-test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/native"
     "${infiltratr_common_SOURCE_DIR}/include")
-  target_include_directories(btrfs-duplicate-directory-test PRIVATE "${BTRFS_LZO_INCLUDE}")
-  target_link_libraries(btrfs-duplicate-directory-test PRIVATE ZLIB::ZLIB
-    "${BTRFS_LZO_ENCODER}" "${BTRFS_ZSTD_ENCODER}")
   target_compile_options(btrfs-duplicate-directory-test PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME btrfs-v2-duplicate-directory-corruption

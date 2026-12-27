@@ -161,3 +161,128 @@ static void lzo_extent(Writer *w, Finder *f, const uint8_t *p, unsigned n, unsig
     }
     infiltratr_store_le32(w->out, w->used);
 }
+
+enum { CHUNK = 32768 };
+typedef struct {
+    Finder finder;
+    BtTable table[3];
+    Match seq[CHUNK / 4];
+} ZWriter;
+
+/* Walk each standard decoding table backwards. A symbol's intervals
+ * partition the state space, so exactly one predecessor can be used. */
+static unsigned predecessor(Writer *w, const BtTable *table, unsigned symbol,
+                            unsigned next, bool last)
+{
+    for (unsigned i = 0; i < (1u << table->log); ++i) {
+        BtCell cell = table->row[i];
+        if (cell.symbol != symbol) continue;
+        if (last) return i;
+        if (next >= cell.first && next - cell.first < (1u << cell.bits)) {
+            bits(w, next - cell.first, cell.bits);
+            return i;
+        }
+    }
+    w->full = true;
+    return 0;
+}
+
+static unsigned length_code(unsigned kind, unsigned size, unsigned *base, unsigned *extra)
+{
+    unsigned lo = 0, hi = kind == BT_LL ? 36 : 53;
+    while (hi - lo > 1) {
+        unsigned mid = (hi + lo) / 2;
+        if (bt_length_base(kind, mid, extra) > size) hi = mid;
+        else lo = mid;
+    }
+    *base = bt_length_base(kind, lo, extra);
+    return lo;
+}
+
+static void sequences(Writer *w, const ZWriter *z, unsigned count)
+{
+    if (count >= 128) byte(w, 128 + (count >> 8));
+    byte(w, count);
+    if (!count) return;
+    byte(w, 0); /* predefined distributions */
+    unsigned ll = 0, ml = 0, of = 0;
+    for (unsigned i = count; i && !w->full; --i) {
+        Match m = z->seq[i - 1];
+        unsigned lb, le, mb, me, oc = 0;
+        unsigned lc = length_code(BT_LL, m.start, &lb, &le);
+        unsigned mc = length_code(BT_ML, m.length, &mb, &me);
+        unsigned distance = m.distance + 3;
+        for (unsigned n = distance; n > 1; n >>= 1) ++oc;
+        of = predecessor(w, &z->table[BT_OF], oc, of, i == count);
+        ml = predecessor(w, &z->table[BT_ML], mc, ml, i == count);
+        ll = predecessor(w, &z->table[BT_LL], lc, ll, i == count);
+        bits(w, m.start - lb, le);
+        bits(w, m.length - mb, me);
+        bits(w, distance, oc);
+    }
+    bits(w, ml, 6);
+    bits(w, of, 5);
+    bits(w, ll, 6);
+    bits(w, 1, 1);
+    align_byte(w);
+}
+
+static void store24(uint8_t *p, unsigned v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+}
+
+/* Single-segment frames. Keep the match history across blocks and
+ * use raw blocks for locally incompressible regions. */
+static void zstd_extent(Writer *w, ZWriter *z, const uint8_t *p, unsigned n)
+{
+    memset(&z->finder, 0, sizeof(z->finder));
+    for (unsigned i = 0; i < 3; ++i) bt_default_table(&z->table[i], i);
+    infiltratr_store_le32(w->out, 0xfd2fb528u);
+    w->out[4] = 0xa0;
+    infiltratr_store_le32(w->out + 5, n);
+    w->used = 9;
+    for (unsigned first = 0; first < n; first += CHUNK) {
+        unsigned end = n - first < CHUNK ? n : first + CHUNK;
+        if (w->size - w->used < 6) { w->full = true; return; }
+        unsigned header = w->used, count = 0;
+        w->used += 6;
+        for (unsigned at = first; at < end;) {
+            Match m = find(&z->finder, p, at, end, BT_UNIT, CHUNK);
+            append(w, p + at, m.start - at);
+            if (w->full || !m.length) break;
+            z->seq[count++] = (Match){m.start - at, m.length, m.distance};
+            at = m.start + m.length;
+        }
+        store24(w->out + header + 3, ((w->used - header - 6) << 4) | 12);
+        sequences(w, z, count);
+        unsigned type = 2;
+        if (w->full || w->used - header - 3 >= end - first) {
+            type = 0;
+            w->used = header + 3;
+            w->full = false;
+            append(w, p + first, end - first);
+            if (w->full) return;
+        }
+        store24(w->out + header, ((w->used - header - 3) << 3) | (type << 1) | (end == n));
+    }
+}
+
+size_t bt_encoder_space(unsigned codec)
+{
+    return codec == 3 ? sizeof(ZWriter) : sizeof(Finder);
+}
+
+size_t bt_encode(unsigned codec, const uint8_t *plain, unsigned bytes,
+                 unsigned sector, uint8_t *out, void *workspace)
+{
+    if (!workspace || sector < 4096 || (sector & (sector - 1)) ||
+        bytes <= sector || bytes > BT_UNIT || bytes % sector) return 0;
+    Writer w = {.out = out, .size = bytes};
+    if (codec == 1) deflate_extent(&w, workspace, plain, bytes);
+    else if (codec == 2) lzo_extent(&w, workspace, plain, bytes, sector);
+    else if (codec == 3) zstd_extent(&w, workspace, plain, bytes);
+    return w.full ? 0 : w.used;
+}
