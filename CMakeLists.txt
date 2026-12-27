@@ -19,7 +19,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
 add_library(btrfs-driver SHARED native/btrfs_compress.c native/btrfs_zstd.c
   native/btrfs_reader.c native/btrfs_checksum.c module/btrfs_v2_probe.c module/runtime.c)
 set_target_properties(btrfs-driver PROPERTIES
-  PREFIX "" OUTPUT_NAME "BTRFS" SUFFIX ".so"
+  NO_SONAME TRUE PREFIX "" OUTPUT_NAME "BTRFS" SUFFIX ".so"
   C_VISIBILITY_PRESET hidden)
 target_compile_definitions(btrfs-driver PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 target_compile_options(btrfs-driver PRIVATE

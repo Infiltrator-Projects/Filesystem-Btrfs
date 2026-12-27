@@ -7,7 +7,7 @@ imports=$(nm -Du "$module")
 dynamic=$(readelf -dW "$module")
 sections=$(readelf -SW "$module")
 relocations=$(readelf -rW "$module")
-if [[ -n $imports || $dynamic == *'(NEEDED)'* || $sections == *'.infiltrator_boot'* ]]; then
+if [[ -n $imports || $dynamic == *'(NEEDED)'* || $dynamic == *"(SONAME)"* || $sections == *'.infiltrator_boot'* ]]; then
     echo "The filesystem must be one standalone ELF: $module" >&2
     exit 1
 fi
