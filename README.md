@@ -13,7 +13,7 @@
 - Treat any discovered incompatibility as a defect, even after a stable release. Keep implementation completion, original-system interoperability and release status distinct; explicitly record unverified scope and do not claim full compatibility before it is demonstrated.
 
 
-## Single driver in 1.0.22
+## Single driver
 
 Linux and Boot load the same self-contained Common V2 ELF. The host supplies memory and disk I/O. A read-only host cannot issue writes. The module contains native zlib, LZO1X and Zstandard readers and writers. It uses the Infiltrator Libraries headers during compilation and has no shared library imports. The media tests use btrfs-progs as an independent verifier.
 
@@ -27,7 +27,7 @@ Superblocks, chunk mappings and B-trees describe logical addresses and allocatio
 
 ## 3. Common V2 implementation and capabilities
 
-The current native hosted descriptor exposes CORE create, rename, remove, write and truncate in addition to read operations; writable handles, metadata and link changes, xattrs/ACLs, volume maintenance (format, resize, trim, check, scrub and repair), snapshot management, allocation maps and DEFRAG map/plan/execute/verify/recover are present. The freestanding descriptor excludes hosted mutation and relocation; it includes read handles, read metadata and snapshot listing. These are source-level operation declarations, not proof that all Btrfs features or media profiles are supported. The actual native engine, per-operation refusal paths and independent qualification govern supported scope. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+The Common V2 descriptor exposes CORE create, rename, remove, write and truncate in addition to read operations; writable handles, metadata and link changes, xattrs/ACLs, volume maintenance (format, resize, trim, check, scrub and repair), snapshot management, allocation maps and DEFRAG map/plan/execute/verify/recover are present. Boot supplies a read-only host to the same descriptor. Filesystem updates require an appropriate writable host. These are source-level operation declarations, not proof that all Btrfs features or media profiles are supported. The actual native engine, per-operation refusal paths and independent qualification govern supported scope. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
 

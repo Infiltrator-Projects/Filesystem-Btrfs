@@ -137,7 +137,9 @@ int main(int argc, char **argv)
           vol->label(mount,actual_label,sizeof(actual_label),&label_bytes)==IFS_FS_OK &&
           label_bytes==strlen(expected_label) && !strcmp(actual_label,expected_label));
     CHECK(vol->set_label(mount,"ReadOnlyForbidden")==IFS_FS_ACCESS);
-    if (!strcmp(argv[5], "bad-data")) {
+    if (!strcmp(argv[5], "compressed-tail")) {
+        CHECK(!check_file(core, mount, argv[3], "vmlinuz"));
+    } else if (!strcmp(argv[5], "bad-data")) {
         uint8_t byte;
         CHECK(core->read(mount, "/boot/vmlinuz", 0, &byte, 1) == IFS_FS_CORRUPT);
     } else {

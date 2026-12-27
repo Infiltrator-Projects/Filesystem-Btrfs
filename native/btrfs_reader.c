@@ -1716,6 +1716,16 @@ static int read_zstd_extent(BtrfsReader *r, const uint8_t *input, size_t bytes,
     release(r, workspace);
     return valid ? IFS_FS_OK : IFS_FS_CORRUPT;
 }
+static int decode_extent(BtrfsReader *r, uint8_t codec, const uint8_t *input, uint32_t bytes,
+                         uint8_t *plain, size_t length, bool regular)
+{
+    if (codec == 1)
+        return inflate_btrfs_extent(input, bytes, plain, length, regular);
+    if (codec == 2)
+        return lzo_btrfs_extent(input, bytes, plain, length, r->sector, regular);
+    return read_zstd_extent(r, input, bytes, plain, length, regular);
+}
+
 static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, void *ctx)
 {
     FileRead *d = ctx;
@@ -1774,12 +1784,20 @@ static int read_extent(BtrfsReader *r, Key k, const uint8_t *p, uint32_t size, v
             uint8_t *plain = allocate(r, (size_t)ram);
             if (!plain)
                 rc = IFS_FS_NO_MEMORY;
-            else if (p[16] == 1)
-                rc = inflate_btrfs_extent(input, bytes, plain, (size_t)ram, type == 1);
-            else if (p[16] == 2)
-                rc = lzo_btrfs_extent(input, bytes, plain, (size_t)ram, r->sector, type == 1);
-            else
-                rc = read_zstd_extent(r, input, bytes, plain, (size_t)ram, type == 1);
+            else {
+                rc = decode_extent(r, p[16], input, bytes, plain, (size_t)ram, type == 1);
+                /* mkfs.btrfs may end the compressed stream exactly at EOF
+                 * while the extent metadata covers the whole last sector.
+                 * Only retry that precise length for a terminal allocation.
+                 * The request is already bounded by EOF. Never expose the
+                 * undecoded suffix or accept a short interior extent. */
+                if (rc == IFS_FS_CORRUPT && type == 1 && delta + len == ram &&
+                    d->previous_end > d->file_size &&
+                    d->previous_end - d->file_size < r->sector) {
+                    size_t exact = (size_t)(delta + (d->file_size - k.offset));
+                    rc = decode_extent(r, p[16], input, bytes, plain, exact, true);
+                }
+            }
             if (rc == IFS_FS_OK)
                 memcpy(dest, plain + delta + (lo - k.offset), (size_t)(hi - lo));
             release(r, plain);

@@ -68,3 +68,26 @@ sha256sum clean.img bad-tree.img single-bad-tree.img bad-data.img > images.sha25
 "$check" "$module" single-bad-tree.img source 4096 single-bad-tree
 "$check" "$module" bad-data.img source 512 bad-data
 sha256sum -c images.sha256
+
+# Older mkfs.btrfs has no rootdir compression option. On newer releases,
+# cover both full compression units and an unaligned final sector.
+help=$(mkfs.btrfs --help 2>&1 || true)
+if [[ "$help" == *--compress* ]]; then
+    mkdir -p tail/boot
+    python3 - <<'ENDDATA'
+from pathlib import Path
+Path("tail/boot/vmlinuz").write_bytes(bytes(range(251)) * 731)
+ENDDATA
+    for codec in zlib lzo zstd; do
+        truncate -s 192M tail.img
+        mkfs.btrfs -q -f -s 4096 -n 16384 -m dup -d single --csum crc32c \
+            --rootdir tail --compress "$codec" tail.img
+        btrfs inspect-internal dump-tree -t fs tail.img > tail.tree
+        grep -F "($codec)" tail.tree
+        sha256sum tail.img > tail.sha256
+        for sector in 512 4096; do
+            "$check" "$module" tail.img tail "$sector" compressed-tail
+        done
+        sha256sum -c tail.sha256
+    done
+fi
