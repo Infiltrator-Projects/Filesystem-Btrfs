@@ -31,6 +31,20 @@ jobs:
           sh tests/check_v2_exports.sh "$module"
           test -s "$stage/System/Resources/Documentation/Filesystem-Btrfs.pdf"
           test "$(find "$stage" -name '*.ko' | wc -l)" = 0
+      - uses: actions/checkout@v4
+        with:
+          repository: Infiltrator-Projects/BOOT
+          ref: ca959928150fe2073717505629daf39b05bd6d08
+          path: .boot
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Infiltrator-Projects/Libraries
+          ref: 75a99474380a886ca7e8e29205d7e46ebd9f01d0
+          path: .common-v2
+          persist-credentials: false
+      - name: Exchange files between the built driver and Linux on both formatters
+        run: bash tests/native-exchange.sh
       - uses: actions/upload-artifact@v4
         with:
           name: BTRFS-hosted-v2-unqualified-for-boot
