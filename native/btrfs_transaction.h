@@ -508,6 +508,51 @@ static int tx_normalize_shared_backrefs(BtrfsTransaction *tx)
     return tx_normalize_tree_backrefs(tx,tx->old[TX_FILE],tx->leaf[TX_FILE]);
 }
 
+/* The on-disk free-space tree records gaps between extents. The allocator
+ * separately excludes superblock stripes (see block-group.c in the Linux
+ * reference). On DUP the second physical copy may cross a mirror even when
+ * the first is clear. Preserve the on-disk free counters and skip just the
+ * reserved intervals in the logical run. Never project a linear offset onto
+ * striped or parity layouts. For those retain whole-stripe exclusion. */
+static int tx_safe_slot(const Mapping *m,uint64_t start,uint64_t available,
+                        uint64_t bytes,uint64_t *out)
+{
+    static const uint64_t reserved[][2]={
+        {0,UINT64_C(1)<<20},
+        {UINT64_C(64)<<20,(UINT64_C(64)<<20)+65536},
+        {UINT64_C(256)<<30,(UINT64_C(256)<<30)+65536}
+    };
+    if(!bytes || !m->stripes || !m->stripe || m->length>UINT64_MAX-m->logical ||
+       start<m->logical || start-m->logical>m->length ||
+       available>m->length-(start-m->logical))return IFS_FS_CORRUPT;
+    const uint64_t end=start+available;
+    const uint64_t profile=mapping_profile(m);
+    const bool linear=profile==0 || profile==0x10 || profile==0x20 ||
+                      profile==0x200 || profile==0x400;
+    const uint64_t span=mapping_stripe_span(m);
+    if(!span)return IFS_FS_CORRUPT;
+    while(bytes<=end-start) {
+        uint64_t next=start;
+        for(unsigned i=0;i<m->stripes;++i) {
+            uint64_t base=m->stripe[i].physical;
+            if(span>UINT64_MAX-base)return IFS_FS_CORRUPT;
+            uint64_t at=base+(linear?start-m->logical:0);
+            uint64_t limit=at+(linear?bytes:span);
+            for(unsigned j=0;j<sizeof(reserved)/sizeof(reserved[0]);++j) {
+                if(at>=reserved[j][1] || limit<=reserved[j][0])continue;
+                if(!linear)return IFS_FS_NO_SPACE;
+                uint64_t skip=reserved[j][1]-at;
+                if(skip>end-start)return IFS_FS_NO_SPACE;
+                if(next<start+skip)next=start+skip;
+            }
+        }
+        if(next==start){*out=start;return IFS_FS_OK;}
+        start=next;
+    }
+    return IFS_FS_NO_SPACE;
+}
+
+static int tx_confirm_free(BtrfsTransaction *,const Mapping *,uint64_t,uint64_t);
 static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes,
                         uint64_t *logical)
 {
@@ -525,10 +570,18 @@ static int tx_find_free(BtrfsTransaction *tx,const Mapping *chunk,uint64_t bytes
         if(rc!=IFS_FS_OK)return rc;
         if(!count)return IFS_FS_CORRUPT;
         for(unsigned i=0;i<count;++i) {
-            cursor=spans[i].physical_offset+spans[i].length;
+            uint64_t base=spans[i].physical_offset;
+            if(base>=end)return IFS_FS_NO_SPACE;
+            if(base<primary->physical || !spans[i].length ||
+               spans[i].length>UINT64_MAX-base || base+spans[i].length<=cursor)
+                return IFS_FS_CORRUPT;
+            cursor=base+spans[i].length;
             if(spans[i].state==IFS_FS_SPACE_FREE && spans[i].length>=bytes) {
-                *logical=chunk->logical+(spans[i].physical_offset-primary->physical);
-                return IFS_FS_OK;
+                uint64_t at=chunk->logical+(base-primary->physical);
+                rc=tx_safe_slot(chunk,at,(cursor<end?cursor:end)-base,bytes,logical);
+                if(rc==IFS_FS_NO_SPACE)continue;
+                if(rc!=IFS_FS_OK)return rc;
+                return tx_confirm_free(tx,chunk,*logical,bytes);
             }
         }
     }
@@ -565,9 +618,10 @@ static int tx_find_free_logical(BtrfsTransaction *tx,const Mapping *chunk,uint64
             if(!key.offset || key.id%r->sector || key.offset%r->sector ||
                key.offset>chunk->logical+chunk->length-key.id)return IFS_FS_CORRUPT;
             if(key.offset<bytes)continue;
-            int rc=tx_confirm_free(tx,chunk,key.id,bytes);
+            int rc=tx_safe_slot(chunk,key.id,key.offset,bytes,logical);
+            if(rc==IFS_FS_NO_SPACE)continue;
             if(rc!=IFS_FS_OK)return rc;
-            *logical=key.id;return IFS_FS_OK;
+            return tx_confirm_free(tx,chunk,*logical,bytes);
         }
         return IFS_FS_NO_SPACE;
     }
@@ -585,9 +639,10 @@ static int tx_find_free_logical(BtrfsTransaction *tx,const Mapping *chunk,uint64
                 if(!run)start=key.id+bit*r->sector;
                 run+=r->sector;
                 if(run>=bytes) {
-                    int rc=tx_confirm_free(tx,chunk,start,bytes);
+                    int rc=tx_safe_slot(chunk,start+run-bytes,bytes,bytes,logical);
+                    if(rc==IFS_FS_NO_SPACE)continue;
                     if(rc!=IFS_FS_OK)return rc;
-                    *logical=start;return IFS_FS_OK;
+                    return tx_confirm_free(tx,chunk,*logical,bytes);
                 }
             } else run=0u;
         }
@@ -698,14 +753,6 @@ static int tx_open(BtrfsTransaction *tx,BtrfsReader *r,uint32_t data_bytes,bool 
         const Stripe *primary=mapping_member(m,r->device);
         if((type!=4u && type!=5u) || (!linear && !parity) || !primary ||
            m->logical<65536 || primary->physical<(UINT64_C(1)<<20))continue;
-        bool contains=true;
-        const uint64_t mirrors[]={UINT64_C(64)<<20,UINT64_C(256)<<30};
-        uint64_t stripe_span=mapping_stripe_span(m);
-        for(unsigned stripe=0;stripe<m->stripes;++stripe)
-            for(unsigned j=0;j<2;++j)
-                if(m->stripe[stripe].physical<mirrors[j]+65536 &&
-                   mirrors[j]<m->stripe[stripe].physical+stripe_span)contains=false;
-        if(!contains)continue;
         uint64_t metadata=(tx->trees+tx->branch_reserved)*r->node;
         bool colocate=data_bytes && (tx->snapshot || type==5u);
         if(colocate && data_bytes>UINT64_MAX-metadata)return IFS_FS_NO_SPACE;
@@ -1070,6 +1117,9 @@ static int tx_write_logical(BtrfsTransaction *tx,uint64_t logical,uint32_t bytes
 {
     const Mapping *mapping=mapping_at(tx->r,logical,bytes);
     if(!mapping || !(mapping->flags&kind))return IFS_FS_CORRUPT;
+    uint64_t safe;
+    if(tx_safe_slot(mapping,logical,bytes,bytes,&safe)!=IFS_FS_OK || safe!=logical)
+        return IFS_FS_CORRUPT;
     uint64_t profile=mapping_profile(mapping);
     if(profile==UINT64_C(0x80) || profile==UINT64_C(0x100))
         return tx_write_parity(tx,mapping,logical,bytes,data);

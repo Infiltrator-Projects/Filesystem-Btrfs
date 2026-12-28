@@ -84,6 +84,13 @@ if(BUILD_TESTING)
     COMMAND btrfs-native-corruption-test)
   # Test the very same native directory decoder compiled into both V2
   # providers. The real-image Common V2 tests above remain mandatory.
+  add_executable(btrfs-reservation-test tests/test_btrfs_reservations.c
+    native/btrfs_checksum.c native/btrfs_zstd.c native/btrfs_compress.c)
+  target_include_directories(btrfs-reservation-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/native"
+    "${infiltratr_common_SOURCE_DIR}/include")
+  target_compile_options(btrfs-reservation-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME btrfs-super-stripe-placement COMMAND btrfs-reservation-test)
   add_executable(btrfs-duplicate-directory-test
     tests/test_btrfs_duplicate_directory.c
     native/btrfs_checksum.c native/btrfs_zstd.c native/btrfs_compress.c)
