@@ -4,7 +4,7 @@
  * Legacy native analysis and recovery remain available during migration.
  */
 #include <infiltratr/filesystem_module_v2.h>
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include <infiltratr/filesystem_ro_sessions_v2.h>
 /* Strict Common V2 identity is retained even with native LTO and GC. */
 __attribute__((used, retain, section(".ifsmeta"))) static const char ifs_btrfs_v2_identity[] =
