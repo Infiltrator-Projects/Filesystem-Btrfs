@@ -10,7 +10,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 FetchContent_Declare(infiltratr_common
   SOURCE_SUBDIR headers-only
   GIT_REPOSITORY https://github.com/Infiltrator-Projects/Libraries.git
-  GIT_TAG d86d4861c71677421f9e2ce2eb9899d02f3164ed)
+  GIT_TAG b30c84e3544629a14b84e9af04d61aa3161ee340)
 FetchContent_MakeAvailable(infiltratr_common)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.h"
   "#define LD_VERSION \"${PROJECT_VERSION}\"\n")

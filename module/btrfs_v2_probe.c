@@ -4,6 +4,7 @@
  * Legacy native analysis and recovery remain available during migration.
  */
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_partition_provider_v2.h>
 #include <infiltratr/filesystem_ro_sessions_v2.h>
 /* Strict Common V2 identity is retained even with native LTO and GC. */
 __attribute__((used, retain, section(".ifsmeta"))) static const char ifs_btrfs_v2_identity[] =
@@ -1086,9 +1087,10 @@ static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
     if(group==IFS_FS_GROUP_FORMAT_PROFILE)return &format_profile_ops.header;
     return NULL;
 }
-static const IfsFsModuleApiV2 api = {
+static const IfsPartitionModuleV2 api = {
+    {
     .abi_version = IFS_FS_COMMON_ABI_V2,
-    .structure_bytes = sizeof(IfsFsModuleApiV2),
+    .structure_bytes = sizeof(IfsPartitionModuleV2),
     .format_id = "btrfs",
     .runtime_profiles = (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE),
     .group_mask = IFS_FS_GROUP_BIT(IFS_FS_GROUP_HANDLES) |
@@ -1099,8 +1101,10 @@ static const IfsFsModuleApiV2 api = {
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)
                   |IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
                   ,
-    .query_group = query};
+    .query_group = query},
+    IFS_PARTITION_PROVIDER_V2
+};
 __attribute__((visibility("default"))) const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void)
 {
-    return &api;
+    return &api.base;
 }
