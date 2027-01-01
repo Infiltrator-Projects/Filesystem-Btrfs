@@ -5,7 +5,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 . "$root/standalone/identity.sh"
-package="infiltrator-${repository,,}"
+package="${repository,,}"
 version=$(tr -d '\r\n' < VERSION)
 [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo 'Invalid VERSION' >&2; exit 1; }
 if [ ! -d /Temporary ]; then
@@ -33,9 +33,7 @@ check_tools() {
     :
   fi
   if ((missing)); then
-    [[ $1 == install ]] || { echo 'Missing native BTRFS build prerequisites' >&2; exit 1; }
-    if ((EUID != 0)); then sudo apt-get update; sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config dpkg-dev;
-    else apt-get update; apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config dpkg-dev; fi
+    exit 1
   fi
 }
 build_deb() {
