@@ -45,9 +45,9 @@ build_deb() {
   mkdir -p "$stage/System/Filesystems" "$stage/System/Resources/Documentation" "$stage/DEBIAN"
   local so="$stage/System/Filesystems/$module"
   bash standalone/build.sh --profile "$profile" --output "$so"
-  c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror standalone/manual.cpp -o "$work/btrfs-manual"
   local pdf="$stage/System/Resources/Documentation/$repository.pdf"
-  "$work/btrfs-manual" docs/Btrfs.pdfstreams "$pdf" "$version"
+  install -m 0644 "docs/Btrfs.pdf" "$pdf"
+  cmp "docs/Btrfs.pdf" "$pdf"
   test "$(head -c 5 "$pdf")" = '%PDF-'
   local source_hash=$(revision)
   [[ $source_hash =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source revision' >&2; return 1; }
