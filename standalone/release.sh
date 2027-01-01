@@ -40,10 +40,10 @@ build_deb() {
   local profile=$1 destination=$2
   local stage="$work/package-root"
   rm -rf "$stage"
-  mkdir -p "$stage/System/Filesystems" "$stage/System/Resources/Documentation" "$stage/DEBIAN"
-  local so="$stage/System/Filesystems/$module"
+  mkdir -p "$stage/System/Libraries/Filesystems" "$stage/System/Resources/Manuals/Filesystems" "$stage/DEBIAN"
+  local so="$stage/System/Libraries/Filesystems/Btrfs.so"
   bash standalone/build.sh --profile "$profile" --output "$so"
-  local pdf="$stage/System/Resources/Documentation/$repository.pdf"
+  local pdf="$stage/System/Resources/Manuals/Filesystems/Btrfs.pdf"
   install -m 0644 "docs/Btrfs.pdf" "$pdf"
   cmp "docs/Btrfs.pdf" "$pdf"
   test "$(head -c 5 "$pdf")" = '%PDF-'
@@ -69,7 +69,7 @@ build_deb() {
   } > "$stage/DEBIAN/control"
   {
     printf 'Description: Independent BTRFS filesystem shared object for InfiltratorOS\n'
-    printf ' Installs BTRFS.so and its illustrated PDF.\n'
+    printf ' Installs Btrfs.so and its illustrated PDF.\n'
   } >> "$stage/DEBIAN/control"
   mkdir -p "$(dirname "$destination")"
   dpkg-deb --root-owner-group --build "$stage" "$destination"
@@ -126,8 +126,8 @@ install_native() {
     echo "Refusing downgrade from $previous" >&2; return 1
   fi
   if ((EUID == 0)); then dpkg -i "$target"; else sudo dpkg -i "$target"; fi
-  local installed="/System/Filesystems/$module"
-  local pdf="/System/Resources/Documentation/$repository.pdf"
+  local installed="/System/Libraries/Filesystems/Btrfs.so"
+  local pdf="/System/Resources/Manuals/Filesystems/Btrfs.pdf"
   test -f "$installed" && test -f "$pdf"
   test "$(sha256sum "$installed" | cut -d' ' -f1)" = "$(dpkg-query -W -f='${X-Infiltrator-Resource-SHA256}' "$package")"
   test "$(sha256sum "$pdf" | cut -d' ' -f1)" = "$(dpkg-query -W -f='${X-Infiltrator-PDF-SHA256}' "$package")"

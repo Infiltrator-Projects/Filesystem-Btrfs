@@ -102,7 +102,6 @@ if(BUILD_TESTING)
   add_test(NAME btrfs-v2-duplicate-directory-corruption
     COMMAND btrfs-duplicate-directory-test)
 endif()
-install(TARGETS btrfs-driver LIBRARY DESTINATION /System/Filesystems)
+install(FILES "$<TARGET_FILE:btrfs-driver>" DESTINATION /System/Libraries/Filesystems RENAME "Btrfs.so")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/Btrfs.pdf"
-  DESTINATION /System/Resources/Documentation
-  RENAME Filesystem-Btrfs.pdf)
+  DESTINATION /System/Resources/Manuals/Filesystems RENAME "Btrfs.pdf")

@@ -26,10 +26,10 @@ jobs:
           trap 'rm -rf "$stage"' EXIT
           DESTDIR="$stage" cmake --install build
           test "$(find "$stage" -type f | wc -l)" -eq 2
-          module="$stage/System/Filesystems/BTRFS.so"
+          module="$stage/System/Libraries/Filesystems/Btrfs.so"
           cmp build/BTRFS.so "$module"
           sh tests/check_v2_exports.sh "$module"
-          test -s "$stage/System/Resources/Documentation/Filesystem-Btrfs.pdf"
+          test -s "$stage/System/Resources/Manuals/Filesystems/Btrfs.pdf"
           test "$(find "$stage" -name '*.ko' | wc -l)" = 0
       - uses: actions/checkout@v4
         with:
