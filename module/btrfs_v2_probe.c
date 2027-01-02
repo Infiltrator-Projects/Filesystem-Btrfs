@@ -1056,26 +1056,44 @@ static int truncate_file(void *volume,const char *path,uint64_t size)
     int rc; Mount *m=begin_tree_change(volume,&rc);
     return m ? finish_tree_change(m,btrfs_reader_change_data(m->reader,path,size,NULL,0,true)) : rc;
 }
-static const IfsFsCoreOpsV2 core = {
-    .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsCoreOpsV2), IFS_FS_GROUP_CORE, 0u,
-               IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT | IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
-                   IFS_FS_CORE_READ
-                   | IFS_FS_CORE_CREATE | IFS_FS_CORE_RENAME | IFS_FS_CORE_REMOVE | IFS_FS_CORE_WRITE | IFS_FS_CORE_TRUNCATE
+#include "filesystem_identity_v2.h"
+
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    static const uint64_t offsets[] = { 65600u, 67108928u, 274877907008u };
+    uint8_t b[8];
+    for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        int rc = ifs_id_read(h, offsets[i], b, sizeof b);
+        if (rc == IFS_FS_NOT_FOUND) continue;
+        if (rc) return rc;
+        if (ifs_id_bytes(b, "_BHRfS_M", 8)) return IFS_FS_OK;
+    }
+    return IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core = {
+    {
+        .header = {IFS_FS_GROUP_ABI_V2, sizeof(IfsFsIdentityCoreV2), IFS_FS_GROUP_CORE, 0u,
+                   IFS_FS_CORE_PROBE | IFS_FS_CORE_MOUNT | IFS_FS_CORE_STAT | IFS_FS_CORE_LIST |
+                       IFS_FS_CORE_READ
+                       | IFS_FS_CORE_CREATE | IFS_FS_CORE_RENAME | IFS_FS_CORE_REMOVE | IFS_FS_CORE_WRITE | IFS_FS_CORE_TRUNCATE
+        },
+        .probe = probe,
+        .mount = mount_volume,
+        .unmount = unmount_volume,
+        .stat = stat_file,
+        .directory_entry = list_directory,
+        .read = read_file,
+        .create = create_entry, .rename = rename_entry, .remove = remove_entry, .write = write_file, .truncate = truncate_file,
     },
-    .probe = probe,
-    .mount = mount_volume,
-    .unmount = unmount_volume,
-    .stat = stat_file,
-    .directory_entry = list_directory,
-    .read = read_file,
-    .create = create_entry, .rename = rename_entry, .remove = remove_entry, .write = write_file, .truncate = truncate_file,
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
 };
 static const IfsFsGroupHeaderV2 *query(uint32_t group, uint32_t lo, uint32_t hi)
 {
     if (lo > IFS_FS_GROUP_ABI_V2 || hi < IFS_FS_GROUP_ABI_V2)
         return NULL;
     if (group == IFS_FS_GROUP_CORE)
-        return &core.header;
+        return &core.base.header;
     if (group == IFS_FS_GROUP_HANDLES)
         return &handle_ops.header;
     if (group == IFS_FS_GROUP_VOLUME)
